@@ -1,0 +1,16 @@
+site_name: MakeDiskPy Documentation
+site_description: User guide for generating isolated disk galaxy initial conditions with MakeDiskPy.
+docs_dir: doc
+
+theme:
+  name: mkdocs
+  locale: en
+
+nav:
+  - Home: index.md
+  - User Guide: user-guide.md
+  - How It Works: how-it-works.md
+
+validation:
+  links:
+    anchors: warn
