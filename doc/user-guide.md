@@ -11,7 +11,7 @@ MakeDiskPy generates Gadget-HDF5 initial conditions for isolated disk galaxy sim
 
 ## Requirements
 
-Both workflows require Python 3.10 or newer and the NumPy, SciPy, and h5py versions listed in the project’s `requirements.txt`. If your environment already has these dependencies, you can start immediately. Otherwise, run the following from the MakeDiskPy directory using the interpreter that will run the generator.
+Both workflows use Python 3.10 or newer with NumPy, SciPy, and h5py. Use an existing environment that meets `requirements.txt` or install the dependencies from the MakeDiskPy directory.
 
 ```sh
 python -m pip install -r requirements.txt
@@ -19,7 +19,7 @@ python -m pip install -r requirements.txt
 
 ## Command-line usage
 
-The command line runs `MakeDiskPy.py` directly and requires no MakeDiskPy installation. Run these commands from the directory containing `MakeDiskPy.py`.
+Run the script directly from the directory containing `MakeDiskPy.py`.
 
 ### Create a configuration
 
@@ -207,7 +207,7 @@ For each component, supply at most one of `n_*` and `m_part_*`. The generator ro
 
 ## HDF5 output
 
-The generator writes one Gadget-HDF5 file (`ICFormat = 3`) containing a `Header` group and the particle groups present in the model. The companion `*_info.txt` records the setup and diagnostics. The HDF5 file is published first, so check both outputs if a run reports a write error. The writer uses Gadget-2/3 header attributes. GIZMO read-in has been verified by the project. Direct GADGET-4 HDF5 read-in has yet to be tested.
+The generator writes one Gadget-HDF5 file (`ICFormat = 3`) with Gadget-2/3 header attributes and the particle groups present in the model. The companion `*_info.txt` records the setup and diagnostics.
 
 | Group | Component |
 | --- | --- |

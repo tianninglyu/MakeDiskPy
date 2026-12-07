@@ -69,18 +69,3 @@ The HDF5 writer assigns sequential IDs across particle groups and replaces the d
 | `eddington_diag`, `bulge_eddington_diag` | Particle-weighted density reconstruction errors for the velocity-table rows used during sampling. The summaries also report the fraction of energy bins clipped from negative values and the number of particles that used uniform speed fallback. |
 | `Q_star_min`, `Q_gas_min` | Minimum modeled Toomre Q over the interior radial ranges used for each disk. These values describe local stability. |
 | `v_circ_midplane` | Circular speed derived from the radial potential gradient at the grid height nearest the midplane. Gas and stellar streaming speeds also depend on pressure or velocity dispersion. |
-
-Grid resolution, numerical truncation, and finite sampling affect the initial conditions. An isolated evolution test can reveal how a specific realization's density profiles, disk thickness, and velocity dispersions change over time.
-
-### Grid refinement example
-
-This generator-level check uses `r_cut_gas = 7.0` kpc, `seed = 42`, `strict_convergence = true`, 20,000 gas particles, and 1,000 particles each for the halo, stellar disk, and bulge. Other model parameters use their defaults. Keep the model fixed and vary `n_R_grid` and `n_z_grid`.
-
-| Grid | Half-column mass height near 5 kpc | Median gas azimuthal speed divided by circular speed at 6.8–7.0 kpc |
-| --- | ---: | ---: |
-| 48 × 32 | 72.8 pc | 100.1% |
-| 96 × 64 | 66.7 pc | 99.6% |
-| 144 × 96 | 64.6 pc | 99.5% |
-| 192 × 128 | 63.6 pc | 99.5% |
-
-The half-column height encloses half the gas surface density about the midplane and was measured directly from the solved density at the radial grid center nearest 5 kpc. The two finest grids differ by about 1.5% in this height. The mean gas specific angular momentum varies by about 0.3% across the four resolutions. Use the same comparison for the quantities and radial range relevant to your model.

@@ -25,7 +25,7 @@ python -m pip install -r requirements.txt
 
 ## Command line with JSON
 
-Run `MakeDiskPy.py` directly from the terminal. This mode requires only the script and an environment with the dependencies above. There is no MakeDiskPy package to install.
+Run `MakeDiskPy.py` directly from a terminal in the Python environment described above.
 
 Run without a configuration file to generate `isolated_galaxy_ic.hdf5` in the current directory. The default model contains 20,000 gas, 50,000 halo, 30,000 stellar disk, and 10,000 bulge particles.
 

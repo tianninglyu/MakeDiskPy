@@ -1,7 +1,6 @@
 """
 MakeDiskPy: Hybrid Axisymmetric Isolated Disk Galaxy Initial Conditions Generator
-Output format: Gadget-HDF5 (ICFormat = 3) using Gadget-2/3 & GIZMO header
-attributes (verified with GIZMO; direct GADGET-4 HDF5 read-in is untested).
+Output format: Gadget-HDF5 (ICFormat = 3) with Gadget-2/3 header attributes.
 
 Methodology
 -----------
@@ -983,11 +982,7 @@ def write_gadget_hdf5(
     long_ids: bool = False,
     has_metals: bool = False,
 ) -> None:
-    """
-    Write particle datasets to a Gadget-HDF5 (ICFormat = 3) file using
-    Gadget-2/3 & GIZMO header attributes (verified with GIZMO; direct
-    GADGET-4 HDF5 read-in has not yet been tested).
-    """
+    """Write particle datasets to Gadget-HDF5 (ICFormat = 3) with Gadget-2/3 header attributes."""
     float_dtype = np.float64 if double_precision else np.float32
     num_part = np.zeros(6, dtype=np.int64)
     for ptype, data in particles.items():
