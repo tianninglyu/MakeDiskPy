@@ -13,13 +13,13 @@ Model parameters
 
 ## Set the virial scale and component masses
 
-The generator evaluates the Hubble parameter at the configured `redshift`. It uses `M200` if supplied and `v200` otherwise to determine the virial mass, radius, and circular velocity. These satisfy `v200 = 10 H(z) r200` and `v200² = G M200 / r200`. Redshift enters the virial scaling, and the output represents an isolated system in physical, non-comoving units.
+The generator evaluates the Hubble parameter at the configured `redshift`. It uses `M200` if supplied and `v200` otherwise to determine the reference virial mass, radius, and circular velocity. These satisfy `v200 = 10 H(z) r200` and `v200² = G M200 / r200`. Redshift enters the virial scaling, and the output represents an isolated system in physical, non-comoving units.
 
 The disk receives a fraction `m_d` of the virial mass, and `f_gas` divides that disk mass between gas and stars. The bulge and optional black hole receive fractions `m_b` and `m_bh` of the virial mass. The dark matter halo receives the remaining mass.
 
 | Component | Density model |
 | --- | --- |
-| Dark matter halo | A truncated Hernquist profile matched to the inner NFW density, or an NFW profile with a smooth outer taper. |
+| Dark matter halo | A truncated Hernquist profile matched to the inner NFW density, or an NFW profile with a complementary error-function taper. See [mass normalization](user-guide.md#virial-scale-and-halo). |
 | Stellar bulge | A truncated spherical Hernquist profile. |
 | Stellar disk | A radially truncated exponential multiplied by a vertical `sech²(z / z_0)` profile. |
 | Gas disk | A truncated exponential surface density with its own scale length and cutoff. The vertical density depends on `gas_vertical_mode`. |
@@ -27,7 +27,7 @@ The disk receives a fraction `m_d` of the virial mass, and `f_gas` divides that 
 
 ## Compute the gravitational field
 
-The code combines the spherical component potentials with the stellar and gas disk potentials on a logarithmically spaced cylindrical grid in radius `R` and height `z`. The model is axisymmetric and symmetric about the midplane. Each disk cell is represented by a circular ring and its reflection across the midplane. The ring kernel uses a complete elliptic integral and a softening length set by the cell dimensions. Rings below a relative mass threshold are skipped.
+The code combines the spherical component potentials with the stellar and gas disk potentials on a logarithmically spaced cylindrical grid in radius `R` and height `z`. The model is axisymmetric and symmetric about the midplane. Each disk cell is represented by a circular ring and its reflection across the midplane. The ring kernel uses a complete elliptic integral and a softening length equal to one quarter of the source cell diagonal, `0.25 × sqrt(ΔR² + Δz²)`. This keeps the radial cell width in the softening scale when the vertical cells are thin. Rings below a relative mass threshold are skipped.
 
 The final potential includes gas self-gravity. A bicubic spline provides the radial and vertical derivatives used for forces, circular speed, and epicyclic frequency. The code also computes a one-dimensional potential for Eddington inversion by averaging the disk contribution over angles and adding the spherical component potentials.
 
@@ -39,11 +39,11 @@ The isothermal pressure per unit density scales with `T / mu`. At a fixed temper
 
 | Mode | Computation |
 | --- | --- |
-| `solve_z` | At fixed temperature, compute the vertical density from the potential difference and normalize each column to its target surface density. Update gas self-gravity and iterate until the density residual falls below `hydro_tol` or the iteration limit is reached. The solver can cache the ring interactions to speed up each update. |
+| `solve_z` | At fixed temperature, compute the vertical density from the potential difference and normalize each column to its target surface density. Iterate with gas self-gravity, using a cached ring kernel when available. Recompute the full potential in float64 and continue iterating if needed. Both the global and radial-column residuals must fall below `hydro_tol` for convergence. |
 | `solve_temp` | At fixed `sech²` density, integrate the hydrostatic equation downward from the top of the grid. Obtain specific internal energy from `P / ρ` and `gamma`, with a temperature floor. |
 | `fixed` | Use the prescribed `sech²` density and isothermal temperature directly. |
 
-In the two hydrostatic modes, the azimuthal speed accounts for the radial pressure gradient and gravity. In `fixed`, the code starts from the circular speed set by gravity. Gas particles start with zero radial and vertical velocity in all three modes.
+In the two hydrostatic modes, the azimuthal speed accounts for the radial pressure gradient and gravity. The pressure derivative uses populated radial cells inside the gas disk. Near the edge, the code evaluates gravity at the particle position and takes the pressure term from the populated grid. In `fixed`, the code starts from the circular speed set by gravity. Gas particles start with zero radial and vertical velocity in all three modes.
 
 ## Compute collisionless velocities
 
@@ -65,9 +65,22 @@ The HDF5 writer assigns sequential IDs across particle groups and replaces the d
 
 | Diagnostic | Interpretation |
 | --- | --- |
-| `hydro_resid` | In `solve_z`, the maximum absolute density change between successive iterations divided by the peak density of the new iterate. If the iteration limit is reached, the generator warns and uses the last iterate. |
-| `eddington_rho_err` | For Eddington halo sampling, the median relative density error obtained by integrating the tabulated speed distribution over speed at selected radii. |
+| `hydro_resid`, `hydro_resid_local` | Final `solve_z` residuals evaluated with the full-grid potential. The global residual normalizes the maximum density change by the grid's peak density. The local residual takes the maximum over active radial columns after normalizing each by its own peak density. |
+| `eddington_diag`, `bulge_eddington_diag` | Particle-weighted density reconstruction errors for the velocity-table rows used during sampling. The summaries also report the fraction of energy bins clipped from negative values and the number of particles that used uniform speed fallback. |
 | `Q_star_min`, `Q_gas_min` | Minimum modeled Toomre Q over the interior radial ranges used for each disk. These values describe local stability. |
 | `v_circ_midplane` | Circular speed derived from the radial potential gradient at the grid height nearest the midplane. Gas and stellar streaming speeds also depend on pressure or velocity dispersion. |
 
 Grid resolution, numerical truncation, and finite sampling affect the initial conditions. An isolated evolution test can reveal how a specific realization's density profiles, disk thickness, and velocity dispersions change over time.
+
+### Grid refinement example
+
+This generator-level check uses `r_cut_gas = 7.0` kpc, `seed = 42`, `strict_convergence = true`, 20,000 gas particles, and 1,000 particles each for the halo, stellar disk, and bulge. Other model parameters use their defaults. Keep the model fixed and vary `n_R_grid` and `n_z_grid`.
+
+| Grid | Half-column mass height near 5 kpc | Median gas azimuthal speed divided by circular speed at 6.8–7.0 kpc |
+| --- | ---: | ---: |
+| 48 × 32 | 72.8 pc | 100.1% |
+| 96 × 64 | 66.7 pc | 99.6% |
+| 144 × 96 | 64.6 pc | 99.5% |
+| 192 × 128 | 63.6 pc | 99.5% |
+
+The half-column height encloses half the gas surface density about the midplane and was measured directly from the solved density at the radial grid center nearest 5 kpc. The two finest grids differ by about 1.5% in this height. The mean gas specific angular momentum varies by about 0.3% across the four resolutions. Use the same comparison for the quantities and radial range relevant to your model.

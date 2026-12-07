@@ -1,16 +1,24 @@
 """
 MakeDiskPy: Hybrid Axisymmetric Isolated Disk Galaxy Initial Conditions Generator
-Output format: Gadget-HDF5 (ICFormat = 3), compatible with Gadget-2/3/4 and GIZMO.
+Output format: Gadget-HDF5 (ICFormat = 3) using Gadget-2/3 & GIZMO header
+attributes (verified with GIZMO; direct GADGET-4 HDF5 read-in is untested).
 
 Methodology
 -----------
 - Spherical components (dark matter halo and stellar bulge):
     Exact isotropic Eddington inversion f(E) in the spherically averaged total
-    potential (cf. Kazantzidis et al. 2004), supporting both Hernquist profiles
-    matched to NFW inner densities (Springel, Di Matteo & Hernquist 2005) and
-    smoothly truncated NFW profiles (Springel & White 1999). Halo rotation can
-    be specified directly via the Peebles (1969) spin parameter lambda_P or via
-    a prograde streaming fraction using Lynden-Bell tangential velocity reversal.
+    potential (cf. Kazantzidis et al. 2004), supporting:
+      * "hernquist": NFW-matched Hernquist sphere following Springel, Di Matteo
+        & Hernquist (2005), where the total galaxy mass equals M200 and the
+        inner density matches an NFW halo of mass M200 and concentration c.
+      * "nfw": NFW halo smoothly tapered beyond r200 via a C^infinity
+        complementary error-function window (cf. DICE; Perret et al. 2014) for
+        artifact-free Eddington inversion, with configurable mass normalization
+        via nfw_mass_norm ("r200" anchors M_dm(<r200) = M_dm; "total" anchors
+        total halo mass M_tot = M_dm).
+    Halo rotation can be specified directly via the Peebles (1969) spin
+    parameter lambda_P or via a prograde streaming fraction using Lynden-Bell
+    tangential velocity reversal.
 - Stellar disk:
     Truncated exponential-sech^2 profile with cylindrical Jeans vertical
     dispersion, epicyclic azimuthal dispersion, bounded asymmetric drift, and
@@ -26,8 +34,7 @@ Methodology
 - Gravitational potential:
     Exact truncated spherical potentials combined with axisymmetric circular-ring
     potentials (complete elliptic integral of the first kind) on a logarithmic
-    (R, z) grid, accelerated with source-ring pruning and cached Green's-matrix
-    evaluation during hydrostatic iterations, and differentiated via bicubic splines.
+    (R, z) grid, differentiated via bicubic splines.
 
 Unit System (Standard Gadget Units)
 -----------------------------------
@@ -39,9 +46,7 @@ Unit System (Standard Gadget Units)
 from dataclasses import asdict, dataclass, fields
 from math import isfinite
 from numbers import Integral, Real
-import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import time
 import warnings
 
@@ -49,7 +54,7 @@ import h5py
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.interpolate import RectBivariateSpline, RegularGridInterpolator
-from scipy.special import ellipk
+from scipy.special import ellipk, erfc
 
 # Physical constants in standard Gadget units (kpc, 1e10 Msun, km/s)
 G_GADGET = 43007.1          # kpc (km/s)^2 / (1e10 Msun)
@@ -57,13 +62,21 @@ H0_GADGET = 0.1             # 100 h km/s/Mpc = 0.1 h km/s/kpc
 K_B_CGS = 1.380649e-16      # erg / K
 M_P_CGS = 1.6726219e-24     # g
 
+# Default particle counts when neither n_<comp> nor m_part_<comp> is specified
+DEFAULT_N_PART = {
+    "gas": 20000,
+    "halo": 50000,
+    "disk": 30000,
+    "bulge": 10000,
+}
+
 
 @dataclass
 class GalaxyParams:
     """Configuration parameters for an isolated axisymmetric disk galaxy IC."""
 
     # Virial and cosmological parameters (specify EITHER M200 [1e10 Msun] OR v200 [km/s])
-    M200: float | None = None         # Virial mass [1e10 Msun]; overrides v200 if set
+    M200: float | None = None         # Nominal virial mass [1e10 Msun]; overrides v200 if set
     v200: float = 160.0               # Virial circular velocity [km/s] (used if M200 is None)
     c: float = 12.0                   # NFW concentration parameter c200
     redshift: float = 0.0             # Formation redshift z (sets H(z) for r200 and v200)
@@ -72,14 +85,15 @@ class GalaxyParams:
     omega_l: float = 0.7              # Dark energy density parameter (for H(z))
 
     # Dark matter halo model and rotation
-    halo_profile: str = "hernquist"   # "hernquist" (NFW-matched) or "nfw" (smoothly truncated)
+    halo_profile: str = "hernquist"   # "hernquist" (Springel+05 NFW-matched) or "nfw" (smoothly tapered)
+    nfw_mass_norm: str = "r200"       # NFW mass anchor: "r200" (M_dm(<r200)=M_dm) or "total" (M_tot=M_dm)
     halo_vel_method: str = "eddington"  # "eddington" (exact f(E), recommended) or "jeans"
     halo_lambda: float | None = None  # Target Peebles (1969) spin lambda_P (signed; mutually exclusive with halo_spin_frac)
     halo_spin_frac: float = 0.0       # Net prograde fraction in [-1, 1] (used if halo_lambda is None)
 
     # Component mass fractions (relative to M200)
     m_d: float = 0.041                # Total disk mass fraction (stars + gas)
-    f_gas: float = 0.2                # Gas mass fraction of the disk (M_gas / M_d)
+    f_gas: float = 0.2                # Gas mass fraction of the disk (M_gas / M_d), in [0, 1]
     m_b: float = 0.0136               # Stellar bulge mass fraction
     m_bh: float = 0.0                 # Optional central black hole mass fraction
 
@@ -101,8 +115,8 @@ class GalaxyParams:
     gas_vertical_mode: str = "solve_z"  # "solve_z", "solve_temp", or "fixed"
     gas_temp: float = 1.0e4           # Gas temperature [K] (used in "solve_z" and "fixed")
     gas_temp_min: float = 100.0       # Floor temperature [K] in "solve_temp" at large |z|
-    gamma: float = 5.0 / 3.0          # Adiabatic index
-    mu: float = 0.6                   # Mean molecular weight
+    gamma: float = 5.0 / 3.0          # Adiabatic index (must be > 1)
+    mu: float = 0.6                   # Mean molecular weight (must be > 0)
 
     # Optional chemistry and SPH fields (absolute metal mass fraction Z, not Z_sun)
     gas_metallicity: float | None = None
@@ -110,20 +124,27 @@ class GalaxyParams:
     write_smoothing_length: bool = True
     n_des_ngb: float = 32.0           # Target neighbor count for initial SmoothingLength estimate
 
-    # Particle counts
-    n_gas: int = 20000
-    n_halo: int = 50000
-    n_disk: int = 30000
-    n_bulge: int = 10000
+    # Particle counts OR target particle masses [1e10 Msun] (mutually exclusive per component)
+    # If both n_<comp> and m_part_<comp> are None, DEFAULT_N_PART is used for nonzero components.
+    n_gas: int | None = None
+    n_halo: int | None = None
+    n_disk: int | None = None
+    n_bulge: int | None = None
+    m_part_gas: float | None = None
+    m_part_halo: float | None = None
+    m_part_disk: float | None = None
+    m_part_bulge: float | None = None
 
     # Potential and Jeans grid resolution
     n_R_grid: int = 96
     n_z_grid: int = 64
-    n_hydro_iter: int = 10
+    n_hydro_iter: int | None = None   # Max solve_z iterations (None = iterate automatically until hydro_tol)
     hydro_tol: float = 1e-3
+    strict_convergence: bool = False  # Raise RuntimeError instead of warning if solve_z does not converge
 
     # Output options
     output_file: str = "isolated_galaxy_ic.hdf5"
+    overwrite: bool = False           # Require explicit True (or --force on CLI) to overwrite existing outputs
     double_precision: bool = False
     long_ids: bool = False
     seed: int = 42
@@ -160,17 +181,20 @@ def truncated_hernquist_mass_fraction(r_max: float, a: float) -> float:
     return float((r_max / (r_max + a)) ** 2)
 
 
-def truncated_hernquist_density(r: np.ndarray, M: float, a: float, r_max: float) -> np.ndarray:
+def truncated_hernquist_density(
+    r: np.ndarray, M: float, a: float, r_max: float, clip_outer: bool = True
+) -> np.ndarray:
     """
     3D density of a Hernquist sphere truncated at r_max and normalized so that
     the enclosed mass within r <= r_max equals M exactly.
+    Set clip_outer=False for smooth Eddington inversion out to r >> r_max.
     """
     if M <= 0.0:
         return np.zeros_like(r, dtype=np.float64)
     M_eff = M / truncated_hernquist_mass_fraction(r_max, a)
     r_safe = np.maximum(r, 1e-6)
     rho = (M_eff / (2.0 * np.pi)) * a / (r_safe * (r_safe + a) ** 3)
-    return np.where(r <= r_max, rho, 0.0)
+    return np.where(r <= r_max, rho, 0.0) if clip_outer else rho
 
 
 def truncated_hernquist_potential(r: np.ndarray, M: float, a: float, r_max: float) -> np.ndarray:
@@ -191,15 +215,26 @@ def truncated_hernquist_potential(r: np.ndarray, M: float, a: float, r_max: floa
 class SphericalHalo:
     """
     Spherical dark matter halo supporting:
-      - "hernquist": NFW-matched Hernquist sphere with large outer cutoff
-        (r_max = max(200 * a, 10 * r200), >99% enclosed mass) and exact
-        self-consistent truncated density and potential.
-      - "nfw": NFW profile inside r200 with smooth exponential taper beyond
-        r200 (Springel & White 1999), tabulated to high precision.
+      - "hernquist": NFW-matched Hernquist sphere (Springel, Di Matteo &
+        Hernquist 2005) with large outer cutoff r_max = max(200*a, 10*r200)
+        (>99% enclosed mass) and total mass M_tot = M_dm.
+      - "nfw": NFW profile smoothly tapered beyond r200 via a C^infinity
+        complementary error-function window 0.5 * erfc((r/r_cut - 1) / (sqrt(2)*sigma_cut))
+        with r_cut = 1.6*r200, sigma_cut = 0.20, r_max = 3.6*r200. Normalized so
+        that the enclosed mass within r200 equals M_dm exactly; the smooth outer
+        tail increases M_tot above M_dm while keeping f(E) >= 0 everywhere.
     """
 
-    def __init__(self, profile: str, M_dm: float, r200: float, c: float):
+    def __init__(
+        self,
+        profile: str,
+        M_dm: float,
+        r200: float,
+        c: float,
+        nfw_mass_norm: str = "r200",
+    ):
         self.profile = profile.lower()
+        self.nfw_mass_norm = nfw_mass_norm.lower()
         self.M_dm = M_dm
         self.r200 = r200
         self.c = c
@@ -208,40 +243,50 @@ class SphericalHalo:
         if self.profile == "hernquist":
             self.a = hernquist_scale_length(r200, c)
             self.r_max = max(200.0 * self.a, 10.0 * r200)
+            self.M_tot = float(M_dm)
+            self.M_enc_r200 = float(
+                M_dm
+                * truncated_hernquist_mass_fraction(r200, self.a)
+                / truncated_hernquist_mass_fraction(self.r_max, self.a)
+            )
         elif self.profile == "nfw":
             self.a = self.r_s
-            self.r_decay = 0.1 * r200
-            self.r_max = r200 + 8.0 * self.r_decay
+            self.r_cut = 1.6 * r200
+            self.sigma_cut = 0.20
+            self.r_max = 3.6 * r200
             self._init_nfw_tables()
         else:
             raise ValueError(f"Unsupported halo_profile: {profile!r}")
 
     def _init_nfw_tables(self) -> None:
-        """Tabulate truncated NFW density, enclosed mass, and potential on a 1D grid."""
+        """Tabulate C^infinity-tapered NFW density, enclosed mass, and potential."""
         r = np.concatenate(([0.0], np.geomspace(1e-5 * self.r_s, self.r_max, 4096)))
-        x = r / self.r_s
-        x_safe = np.maximum(x, 1e-12)
-        rho_raw = 1.0 / (x_safe * (1.0 + x_safe) ** 2)
-
-        x200 = self.c
-        eps_slope = -(1.0 + 3.0 * x200) / (1.0 + x200) + self.r200 / self.r_decay
-        outer = r > self.r200
-        if np.any(outer):
-            rho_200 = 1.0 / (x200 * (1.0 + x200) ** 2)
-            rho_raw[outer] = (
-                rho_200
-                * (r[outer] / self.r200) ** eps_slope
-                * np.exp(-(r[outer] - self.r200) / self.r_decay)
-            )
+        x = np.maximum(r / self.r_s, 1e-12)
+        taper = 0.5 * erfc((r / self.r_cut - 1.0) / (np.sqrt(2.0) * self.sigma_cut))
+        rho_raw = (1.0 / (x * (1.0 + x) ** 2)) * taper
         rho_raw[0] = rho_raw[1]
 
         dM = 4.0 * np.pi * (0.5 * (r[:-1] + r[1:])) ** 2 * 0.5 * (rho_raw[:-1] + rho_raw[1:]) * np.diff(r)
         M_enc = np.concatenate(([0.0], np.cumsum(dM)))
-        scale = self.M_dm / M_enc[-1]
+
+        if self.nfw_mass_norm == "r200":
+            # Anchor enclosed DM mass inside r200 to M_dm (M_tot > M_dm due to outer taper)
+            M_anchor = float(np.interp(self.r200, r, M_enc))
+        elif self.nfw_mass_norm == "total":
+            # Anchor total truncated DM mass to M_dm (total box mass equals M200)
+            M_anchor = float(M_enc[-1])
+        else:
+            raise ValueError(
+                f"Unsupported nfw_mass_norm={self.nfw_mass_norm!r}; expected 'r200' or 'total'."
+            )
+        scale = self.M_dm / max(M_anchor, 1e-30)
+
         self._r_tab = r
         self._rho_tab = rho_raw * scale
         self._M_tab = M_enc * scale
-        self._cdf_tab = self._M_tab / self._M_tab[-1]
+        self.M_tot = float(self._M_tab[-1])
+        self.M_enc_r200 = float(np.interp(self.r200, self._r_tab, self._M_tab))
+        self._cdf_tab = self._M_tab / max(self.M_tot, 1e-30)
 
         r_safe = np.maximum(r, 1e-12)
         integrand = 4.0 * np.pi * r * self._rho_tab
@@ -255,18 +300,24 @@ class SphericalHalo:
     def density(self, r: np.ndarray) -> np.ndarray:
         """Return 3D dark matter density [1e10 Msun / kpc^3] at radius r [kpc]."""
         if self.profile == "hernquist":
-            return truncated_hernquist_density(r, self.M_dm, self.a, self.r_max)
+            return truncated_hernquist_density(r, self.M_tot, self.a, self.r_max)
+        return np.interp(np.maximum(r, 1e-6), self._r_tab, self._rho_tab, right=0.0)
+
+    def eddington_density(self, r: np.ndarray) -> np.ndarray:
+        """Return smooth 3D density for Eddington inversion without a hard outer cliff."""
+        if self.profile == "hernquist":
+            return truncated_hernquist_density(r, self.M_tot, self.a, self.r_max, clip_outer=False)
         return np.interp(np.maximum(r, 1e-6), self._r_tab, self._rho_tab, right=0.0)
 
     def potential(self, r: np.ndarray) -> np.ndarray:
         """Return dark matter gravitational potential [(km/s)^2] at radius r [kpc]."""
         if self.profile == "hernquist":
-            return truncated_hernquist_potential(r, self.M_dm, self.a, self.r_max)
+            return truncated_hernquist_potential(r, self.M_tot, self.a, self.r_max)
         r_arr = np.asarray(r, dtype=np.float64)
         phi = np.interp(r_arr, self._r_tab, self._phi_tab)
         beyond = r_arr > self._r_tab[-1]
         if np.any(beyond):
-            phi[beyond] = -G_GADGET * self.M_dm / r_arr[beyond]
+            phi[beyond] = -G_GADGET * self.M_tot / r_arr[beyond]
         return phi
 
     def sample_positions(self, rng: np.random.Generator, n: int) -> np.ndarray:
@@ -334,7 +385,8 @@ def axisymmetric_ring_potential(
     R_src = RR.ravel()
     z_src = ZZ.ravel()
     M_src = dM.ravel()
-    eps2 = (0.5 * np.minimum(dR[:, None], dz[None, :])).ravel() ** 2
+    # Cell-diagonal softening prevents 1D ring wire-pinching when dz << dR near the midplane
+    eps2 = (0.25 * np.hypot(dR[:, None], dz[None, :])).ravel() ** 2
 
     mask = M_src > (rel_mass_cut * max_m)
     R_src, z_src, M_src, eps2 = R_src[mask], z_src[mask], M_src[mask], eps2[mask]
@@ -371,8 +423,8 @@ def build_ring_greens_matrix(
 ) -> np.ndarray:
     """
     Precompute the symmetric circular-ring Green's function matrix G_{ij} (float32)
-    on active (R, z >= 0) gas cells so hydrostatic iterations reduce to millisecond
-    matrix-vector products: phi_act = G_mat @ dM_act.
+    on a subset of active (R, z >= 0) cells so hydrostatic iterations reduce to
+    millisecond matrix-vector products: phi_act = G_mat @ dM_act.
     """
     n = R_act.size
     G_mat = np.empty((n, n), dtype=np.float32)
@@ -554,23 +606,40 @@ def sample_eddington_velocities(
     target_peebles_lambda: float | None = None,
     n_r_cdf: int = 256,
     n_v_cdf: int = 256,
-) -> tuple[np.ndarray, float, float, float]:
+) -> tuple[np.ndarray, dict[str, float | int], float, float]:
     """
     Sample isotropic velocities from the exact Eddington inversion distribution
     function f(E) in the spherically averaged total potential Psi(r) = -Phi_bar(r):
 
         f(E) = (1 / (sqrt(2) * pi^2)) * int_0^{sqrt(E - Psi_min)} (d^2 rho / dPsi^2)(E - t^2) dt
 
-    Returns (velocities_xyz, median_density_recovery_rel_err, lambda_P_actual, eff_spin_frac).
+    Returns (velocities_xyz, diagnostics_dict, lambda_P_actual, eff_spin_frac),
+    where diagnostics_dict reports particle-weighted density recovery quantiles,
+    fraction of negative f(E) energy bins clamped to zero, and any uniform fallback count.
     """
+    empty_diag: dict[str, float | int] = {
+        "median_rel_err": 0.0,
+        "p95_rel_err": 0.0,
+        "max_rel_err": 0.0,
+        "frac_gt_5pct": 0.0,
+        "frac_gt_10pct": 0.0,
+        "frac_negative_fE": 0.0,
+        "n_fallback_uniform": 0,
+    }
     if len(pos) == 0:
-        return np.empty((0, 3)), 0.0, 0.0, 0.0
+        return np.empty((0, 3)), empty_diag, 0.0, 0.0
 
     psi_1d = np.minimum.accumulate(-phi_bar)
+    rho_1d = rho_fn(r_1d)
+    pos_rho = rho_1d > 0.0
+    if np.count_nonzero(pos_rho) >= 8:
+        r_1d = r_1d[pos_rho]
+        psi_1d = psi_1d[pos_rho]
+        rho_1d = rho_1d[pos_rho]
     keep = np.concatenate(([True], np.diff(psi_1d) < -1e-12 * np.maximum(psi_1d[:-1], 1.0)))
     r_u = r_1d[keep]
     psi_u = psi_1d[keep]
-    rho_u = rho_fn(r_u)
+    rho_u = rho_1d[keep]
 
     dpsi_dr = np.minimum(np.gradient(psi_u, r_u, edge_order=2), -1e-30)
     drho_dr = np.gradient(rho_u, r_u, edge_order=2)
@@ -595,8 +664,9 @@ def sample_eddington_velocities(
     t_eval = t_max[:, None] * u_t[None, :]
     psi_eval = E_grid[:, None] - t_eval**2
     d2_eval = np.interp(psi_eval, psi_asc, d2_asc, left=0.0, right=0.0)
-    f_E = (1.0 / (np.sqrt(2.0) * np.pi**2)) * (t_max * (d2_eval @ w_t))
-    f_E = np.maximum(f_E, 0.0)
+    f_E_raw = (1.0 / (np.sqrt(2.0) * np.pi**2)) * (t_max * (d2_eval @ w_t))
+    frac_negative_fE = float(np.mean(f_E_raw < 0.0))
+    f_E = np.maximum(f_E_raw, 0.0)
 
     r_part = np.linalg.norm(pos, axis=1)
     r_lo = max(r_u[0], min(float(np.min(r_part)) * 0.9, r_u[1]))
@@ -615,12 +685,7 @@ def sample_eddington_velocities(
 
     rho_rec = 4.0 * np.pi * (v_esc_cdf**3) * np.sum(pdf_w * dw[None, :], axis=1)
     rho_true = rho_fn(r_cdf)
-    mid_mask = (r_cdf > 5.0 * r_u[0]) & (r_cdf < 0.7 * r_u[-1]) & (rho_true > 0)
-    rel_err = (
-        float(np.median(np.abs(rho_rec[mid_mask] - rho_true[mid_mask]) / rho_true[mid_mask]))
-        if np.any(mid_mask)
-        else 0.0
-    )
+    err_bin = np.where(rho_true > 0.0, np.abs(rho_rec - rho_true) / np.maximum(rho_true, 1e-30), 0.0)
 
     cdf_vals = np.cumsum(pdf_w * dw[None, :], axis=1)
     row_sum = cdf_vals[:, -1:]
@@ -632,6 +697,26 @@ def sample_eddington_velocities(
     cdf_w = np.hstack((np.zeros((n_r_cdf, 1)), cdf_vals))
 
     idx = np.clip(np.searchsorted(r_cdf, r_part), 0, n_r_cdf - 1)
+    err_part = err_bin[idx]
+    n_fallback = int(np.sum(bad_rows[idx]))
+    if n_fallback > 0:
+        warnings.warn(
+            f"Eddington inversion fell back to uniform speed sampling for "
+            f"{n_fallback}/{len(pos)} particles due to vanishing f(E) near the outer boundary.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    diagnostics: dict[str, float | int] = {
+        "median_rel_err": float(np.median(err_part)),
+        "p95_rel_err": float(np.percentile(err_part, 95.0)),
+        "max_rel_err": float(np.max(err_part)),
+        "frac_gt_5pct": float(np.mean(err_part > 0.05)),
+        "frac_gt_10pct": float(np.mean(err_part > 0.10)),
+        "frac_negative_fE": frac_negative_fE,
+        "n_fallback_uniform": n_fallback,
+    }
+
     u_v = rng.uniform(0.0, 1.0, size=len(pos))
     w_sample = np.empty(len(pos))
     for j in np.unique(idx):
@@ -657,7 +742,7 @@ def sample_eddington_velocities(
         spin_frac=spin_frac,
         target_peebles_lambda=target_peebles_lambda,
     )
-    return vel, rel_err, lam_actual, eff_spin
+    return vel, diagnostics, lam_actual, eff_spin
 
 
 def solve_vertical_hydrostatic_gas(
@@ -684,6 +769,30 @@ def solve_vertical_hydrostatic_gas(
     norm = np.maximum(norm, 1e-30)
     rho_mid = sigma_gas / norm
     return rho_mid[:, None] * vert
+
+
+def _gas_hydro_residuals(
+    rho_new: np.ndarray, rho_old: np.ndarray, R_grid: np.ndarray, r_cut_gas: float
+) -> tuple[float, float]:
+    """
+    Return (global_resid, local_resid) between consecutive gas density fields.
+      - global_resid: max(|rho_new - rho_old|) / max(rho_new)
+      - local_resid : max over active radii (R <= r_cut_gas) of
+                      max_z(|rho_new(R, z) - rho_old(R, z)|) / max_z(rho_new(R, z))
+    """
+    global_peak = float(np.max(rho_new))
+    if global_peak <= 0.0:
+        return 0.0, 0.0
+    diff = np.abs(rho_new - rho_old)
+    global_resid = float(np.max(diff) / global_peak)
+
+    row_peaks = np.max(rho_new, axis=1)
+    active_R = (R_grid <= r_cut_gas) & (row_peaks > 1e-12 * global_peak)
+    if np.any(active_R):
+        local_resid = float(np.max(np.max(diff[active_R], axis=1) / row_peaks[active_R]))
+    else:
+        local_resid = global_resid
+    return global_resid, local_resid
 
 
 def solve_vertical_hydrostatic_pressure(
@@ -774,10 +883,24 @@ def sample_gas_disk_positions_vectorized(
     phi = rng.uniform(0.0, 2.0 * np.pi, size=n)
 
     cdf_vals = np.cumsum(rho_gas * dz[None, :], axis=1)
-    cdf_vals /= np.maximum(cdf_vals[:, -1:], 1e-30)
-    cdf_z = np.hstack((np.zeros((len(R_grid), 1)), cdf_vals))
+    row_totals = cdf_vals[:, -1]
+    valid_rows = row_totals > 0.0
+    if not np.any(valid_rows):
+        raise RuntimeError(
+            "Gas vertical density profile is identically zero on all radial grid cells."
+        )
 
-    idx = np.clip(np.searchsorted(R_grid, R), 0, len(R_grid) - 1)
+    R_valid = R_grid[valid_rows]
+    cdf_valid = cdf_vals[valid_rows] / row_totals[valid_rows, None]
+    cdf_valid[:, -1] = 1.0
+    cdf_z = np.hstack((np.zeros((len(R_valid), 1)), cdf_valid))
+
+    # Map each sampled radius to the nearest valid radial bin inside r_cut_gas
+    idx_hi = np.clip(np.searchsorted(R_valid, R), 0, len(R_valid) - 1)
+    idx_lo = np.maximum(idx_hi - 1, 0)
+    use_lo = np.abs(R - R_valid[idx_lo]) <= np.abs(R_valid[idx_hi] - R)
+    idx = np.where(use_lo, idx_lo, idx_hi)
+
     u_z = rng.uniform(0.0, 1.0, size=n)
     z_abs = np.empty(n)
     for j in np.unique(idx):
@@ -860,7 +983,11 @@ def write_gadget_hdf5(
     long_ids: bool = False,
     has_metals: bool = False,
 ) -> None:
-    """Atomically write particle datasets to a Gadget-HDF5 (ICFormat = 3) file."""
+    """
+    Write particle datasets to a Gadget-HDF5 (ICFormat = 3) file using
+    Gadget-2/3 & GIZMO header attributes (verified with GIZMO; direct
+    GADGET-4 HDF5 read-in has not yet been tested).
+    """
     float_dtype = np.float64 if double_precision else np.float32
     num_part = np.zeros(6, dtype=np.int64)
     for ptype, data in particles.items():
@@ -871,77 +998,195 @@ def write_gadget_hdf5(
     num_low = (num_part & 0xFFFFFFFF).astype(np.uint32)
     num_high = (num_part >> 32).astype(np.uint32)
 
-    target = Path(filename)
-    with TemporaryDirectory(prefix=".makedisk-", dir=target.parent) as temporary_dir:
-        temporary_file = Path(temporary_dir) / "particles.hdf5"
-        with h5py.File(temporary_file, "w") as f:
-            hdr = f.create_group("Header")
-            hdr.attrs["NumPart_ThisFile"] = num_part.astype(np.int32)
-            hdr.attrs["NumPart_Total"] = num_low
-            hdr.attrs["NumPart_Total_HighWord"] = num_high
-            hdr.attrs["MassTable"] = np.zeros(6, dtype=np.float64)
-            hdr.attrs["Time"] = np.float64(0.0)
-            hdr.attrs["Redshift"] = np.float64(0.0)
-            hdr.attrs["BoxSize"] = np.float64(0.0)
-            hdr.attrs["NumFilesPerSnapshot"] = np.int32(1)
-            hdr.attrs["Omega0"] = np.float64(0.0)
-            hdr.attrs["OmegaLambda"] = np.float64(0.0)
-            hdr.attrs["HubbleParam"] = np.float64(1.0)
-            hdr.attrs["Flag_Sfr"] = np.int32(0)
-            hdr.attrs["Flag_Cooling"] = np.int32(0)
-            hdr.attrs["Flag_Feedback"] = np.int32(0)
-            hdr.attrs["Flag_StellarAge"] = np.int32(0)
-            hdr.attrs["Flag_Metals"] = np.int32(1 if has_metals else 0)
-            hdr.attrs["Flag_DoublePrecision"] = np.int32(1 if double_precision else 0)
-            hdr.attrs["Flag_IC_Info"] = np.int32(0)
+    with h5py.File(filename, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["NumPart_ThisFile"] = num_part.astype(np.int32)
+        hdr.attrs["NumPart_Total"] = num_low
+        hdr.attrs["NumPart_Total_HighWord"] = num_high
+        hdr.attrs["MassTable"] = np.zeros(6, dtype=np.float64)
+        hdr.attrs["Time"] = np.float64(0.0)
+        hdr.attrs["Redshift"] = np.float64(0.0)
+        hdr.attrs["BoxSize"] = np.float64(0.0)
+        hdr.attrs["NumFilesPerSnapshot"] = np.int32(1)
+        hdr.attrs["Omega0"] = np.float64(0.0)
+        hdr.attrs["OmegaLambda"] = np.float64(0.0)
+        hdr.attrs["HubbleParam"] = np.float64(1.0)
+        hdr.attrs["Flag_Sfr"] = np.int32(0)
+        hdr.attrs["Flag_Cooling"] = np.int32(0)
+        hdr.attrs["Flag_Feedback"] = np.int32(0)
+        hdr.attrs["Flag_StellarAge"] = np.int32(0)
+        hdr.attrs["Flag_Metals"] = np.int32(1 if has_metals else 0)
+        hdr.attrs["Flag_DoublePrecision"] = np.int32(1 if double_precision else 0)
+        hdr.attrs["Flag_IC_Info"] = np.int32(0)
 
-            pid_offset = 1
-            for ptype in sorted(particles.keys()):
-                data = particles[ptype]
-                n = len(data["Masses"])
-                if n == 0:
-                    continue
-                grp = f.create_group(f"PartType{ptype}")
-                grp.create_dataset("Coordinates", data=data["Coordinates"].astype(float_dtype, copy=False))
-                grp.create_dataset("Velocities", data=data["Velocities"].astype(float_dtype, copy=False))
-                grp.create_dataset("Masses", data=data["Masses"].astype(float_dtype, copy=False))
-                grp.create_dataset("ParticleIDs", data=np.arange(pid_offset, pid_offset + n, dtype=id_dtype))
-                pid_offset += n
+        pid_offset = 1
+        for ptype in sorted(particles.keys()):
+            data = particles[ptype]
+            n = len(data["Masses"])
+            if n == 0:
+                continue
+            grp = f.create_group(f"PartType{ptype}")
+            grp.create_dataset("Coordinates", data=data["Coordinates"].astype(float_dtype, copy=False))
+            grp.create_dataset("Velocities", data=data["Velocities"].astype(float_dtype, copy=False))
+            grp.create_dataset("Masses", data=data["Masses"].astype(float_dtype, copy=False))
+            grp.create_dataset("ParticleIDs", data=np.arange(pid_offset, pid_offset + n, dtype=id_dtype))
+            pid_offset += n
 
-                for opt_key in ("InternalEnergy", "SmoothingLength", "Metallicity"):
-                    if opt_key in data:
-                        grp.create_dataset(opt_key, data=data[opt_key].astype(float_dtype, copy=False))
-        os.replace(temporary_file, target)
+            for opt_key in ("InternalEnergy", "SmoothingLength", "Metallicity"):
+                if opt_key in data:
+                    grp.create_dataset(opt_key, data=data[opt_key].astype(float_dtype, copy=False))
+
+
+def _format_galaxy_info_text(
+    output_hdf5: str,
+    params: GalaxyParams,
+    info: dict,
+) -> str:
+    """Format a comprehensive human-readable summary for the companion *_info.txt file."""
+    target = Path(output_hdf5)
+    info_path = target.with_name(f"{target.stem}_info.txt")
+
+    ed = info["eddington_diag"]
+    be = info["bulge_eddington_diag"]
+    comps = info["components"]
+
+    lines = [
+        "================================================================================",
+        "MakeDiskPy Isolated Disk Galaxy Initial Conditions Summary",
+        "================================================================================",
+        f"Output HDF5 file       : {target.name}",
+        f"Info summary file      : {info_path.name}",
+        f"Generation time        : {info['elapsed_s']:.2f} s",
+        f"Random seed            : {params.seed}",
+        f"Precision / ID width   : {'float64' if params.double_precision else 'float32'} / {'uint64' if params.long_ids else 'uint32 (auto uint64 if N >= 2^31)'}",
+        "",
+        "[1. Virial & Cosmological Parameters]",
+        f"  M200_ref             : {info['M200_1e10Msun']:.6g} x 1e10 Msun ({info['M200_1e10Msun'] * 1e10:.6g} Msun)",
+        f"  r200                 : {info['r200_kpc']:.4f} kpc",
+        f"  v200                 : {info['v200_kms']:.3f} km/s",
+        f"  Concentration c200   : {params.c:.4g}",
+        f"  Redshift z           : {params.redshift:.4g}",
+        f"  Cosmology (h,Om,OL)  : ({params.h:.4g}, {params.omega_m:.4g}, {params.omega_l:.4g})",
+        "",
+        "[2. Realized Mass Budget & Particle Resolution]",
+        f"  M_tot (all particles): {info['M_tot_1e10Msun']:.6g} x 1e10 Msun ({info['M_tot_1e10Msun'] * 1e10:.6g} Msun)",
+        f"  M(<r200) (realized)  : {info['M_enc_r200_1e10Msun']:.6g} x 1e10 Msun ({100.0 * info['M_enc_r200_frac']:.2f}% of M200_ref)",
+        f"  Total particles      : {info['n_part_total']:,}",
+        "",
+        f"  {'Component':<12s} {'Type':<6s} {'N_part':>12s} {'M_tot [1e10 Msun]':>18s} {'m_part [1e10 Msun]':>20s} {'m_part [Msun]':>16s}",
+        "  " + "-" * 88,
+    ]
+    for label, ptype_str, key in (
+        ("Gas disk", "Type0", "gas"),
+        ("DM halo", "Type1", "halo"),
+        ("Star disk", "Type2", "disk"),
+        ("Bulge", "Type3", "bulge"),
+        ("Black hole", "Type5", "bh"),
+    ):
+        cinfo = comps[key]
+        lines.append(
+            f"  {label:<12s} {ptype_str:<6s} {cinfo['n_part']:>12,d} "
+            f"{cinfo['mass_1e10Msun']:>18.6g} {cinfo['m_part_1e10Msun']:>20.6g} "
+            f"{cinfo['m_part_Msun']:>16.6g}"
+        )
+
+    lines.extend([
+        "",
+        "[3. Structural Parameters]",
+        f"  Halo profile         : {info['halo_profile']} (nfw_mass_norm={info['nfw_mass_norm']})",
+        f"  Halo scale length a  : {info['a_halo_kpc']:.4f} kpc (r_max = {info['r_max_halo_kpc']:.2f} kpc)",
+        f"  Stellar disk         : r_d = {info['r_star_kpc']:.4f} kpc, z_0 = {params.z_0:.4f} kpc, r_cut = {info['r_cut_star_kpc']:.4f} kpc",
+        f"  Gas disk             : r_gas = {info['r_gas_kpc']:.4f} kpc, z_0_gas = {info['z_0_gas_kpc']:.4f} kpc, r_cut = {info['r_cut_gas_kpc']:.4f} kpc",
+        f"  Bulge                : b_scale = {params.b_scale:.4f} kpc (r_max = {info['r_max_bulge_kpc']:.2f} kpc)",
+        "",
+        "[4. Kinematics, Spin & Stability]",
+        f"  Halo velocity method : {info['halo_vel_method']}",
+        f"  Peebles spin lambda_P: {info['halo_lambda_actual']:.5f} (eff_spin_frac = {info['halo_spin_frac_eff']:.4f})",
+        f"  Max circular speed   : {info['v_circ_max_kms']:.3f} km/s",
+        f"  Stellar disk         : f_R = {params.f_R:.3g}, Q_lim = {params.Q_lim:.3g}, Q_star,min = {info['Q_star_min']:.3f}",
+        f"  Gas disk             : Q_gas,min = {info['Q_gas_min']:.3f}",
+        f"  Escape speed cap     : {params.v_esc_frac:.3g} * v_esc",
+        "",
+        "[5. Gas Thermodynamics & Hydrostatic Solver]",
+        f"  gas_vertical_mode    : {info['gas_vertical_mode']}",
+        f"  gas_temp (input)     : {params.gas_temp:.4g} K (T_gas,med realized = {info['T_gas_med_K']:.2f} K)",
+        f"  gamma / mu           : {params.gamma:.5g} / {params.mu:.4g}",
+        f"  Potential grid       : {params.n_R_grid} x {params.n_z_grid}",
+        f"  Hydro iterations     : {info['hydro_n_iter']} (limit={'auto' if params.n_hydro_iter is None else params.n_hydro_iter}, converged={info['hydro_converged']})",
+        f"  Hydro residual       : global = {info['hydro_resid']:.3e}, local = {info['hydro_resid_local']:.3e} (tol = {params.hydro_tol:.3e})",
+        "",
+        "[6. Eddington Inversion Diagnostics]",
+        f"  Halo  : med={ed['median_rel_err']:.3e}, p95={ed['p95_rel_err']:.3e}, max={ed['max_rel_err']:.3e}, "
+        f">5%={100.0 * ed['frac_gt_5pct']:.2f}%, >10%={100.0 * ed['frac_gt_10pct']:.2f}%, "
+        f"neg_fE={100.0 * ed['frac_negative_fE']:.2f}%, fallback={ed['n_fallback_uniform']}",
+        f"  Bulge : med={be['median_rel_err']:.3e}, p95={be['p95_rel_err']:.3e}, max={be['max_rel_err']:.3e}, "
+        f">5%={100.0 * be['frac_gt_5pct']:.2f}%, >10%={100.0 * be['frac_gt_10pct']:.2f}%, "
+        f"neg_fE={100.0 * be['frac_negative_fE']:.2f}%, fallback={be['n_fallback_uniform']}",
+        "",
+        "[7. Optional Chemistry & SPH Fields]",
+        f"  gas_metallicity (Z)  : {params.gas_metallicity}",
+        f"  star_metallicity (Z) : {params.star_metallicity}",
+        f"  write_smoothing_len  : {params.write_smoothing_length} (n_des_ngb = {params.n_des_ngb:.3g})",
+        "================================================================================",
+    ])
+
+    return "\n".join(lines) + "\n"
+
+
+def write_galaxy_info_file(
+    output_hdf5: str,
+    params: GalaxyParams,
+    info: dict,
+) -> Path:
+    """Write a comprehensive summary file alongside the HDF5 IC (*_info.txt)."""
+    target = Path(output_hdf5)
+    info_path = target.with_name(f"{target.stem}_info.txt")
+    info_path.write_text(_format_galaxy_info_text(output_hdf5, params, info), encoding="utf-8")
+    return info_path
 
 
 # -----------------------------------------------------------------------------
-# Main Galaxy Generator Pipeline
+# Parameter Validation and Main Galaxy Generator Pipeline
 # -----------------------------------------------------------------------------
 
-def generate_isolated_galaxy(params: GalaxyParams) -> dict:
-    """
-    Generate an equilibrium isolated disk galaxy IC and write it to Gadget-HDF5.
-
-    Returns a summary dictionary containing virial quantities, stability metrics,
-    realized halo spin, and the midplane circular velocity curve.
-    """
-    t0 = time.perf_counter()
-    float_dtype = np.float64 if params.double_precision else np.float32
-
-    # Validate parameter types and physical bounds
+def _validate_params(params: GalaxyParams) -> tuple[str, str, str]:
+    """Validate parameter types, finiteness, and physical bounds."""
     for field in fields(params):
         if field.name == "v200" and params.M200 is not None:
             continue
         value = getattr(params, field.name)
-        if field.type == float | None and value is None:
+        if field.type in (float | None, int | None) and value is None:
             continue
         if field.type in (float, float | None):
             if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
                 raise ValueError(f"{field.name} must be a finite number, got {value!r}.")
-        elif field.type is int:
+        elif field.type in (int, int | None):
             if isinstance(value, bool) or not isinstance(value, Integral):
                 raise ValueError(f"{field.name} must be an integer, got {value!r}.")
+        elif field.type is bool:
+            if not isinstance(value, bool):
+                raise ValueError(f"{field.name} must be a boolean, got {value!r}.")
 
+    # Virial and cosmological bounds
+    if params.M200 is not None:
+        if params.M200 <= 0.0:
+            raise ValueError(f"M200 must be positive, got {params.M200!r}.")
+    elif params.v200 <= 0.0:
+        raise ValueError(f"v200 must be positive, got {params.v200!r}.")
+    if params.c <= 0.0:
+        raise ValueError(f"c must be positive, got {params.c!r}.")
+    if params.h <= 0.0:
+        raise ValueError(f"h must be positive, got {params.h!r}.")
+    if params.redshift <= -1.0:
+        raise ValueError(f"redshift must be > -1, got {params.redshift!r}.")
+    if params.omega_m < 0.0 or params.omega_l < 0.0:
+        raise ValueError(
+            f"omega_m and omega_l must be nonnegative, got ({params.omega_m!r}, {params.omega_l!r})."
+        )
+    if params.omega_m * (1.0 + params.redshift) ** 3 + params.omega_l <= 0.0:
+        raise ValueError("H(z)^2 must be positive; check omega_m, omega_l, and redshift.")
+
+    # Halo spin and mode selections
     if params.halo_lambda is not None and params.halo_spin_frac != 0.0:
         raise ValueError("Specify at most one of halo_lambda or nonzero halo_spin_frac.")
     if not (-1.0 <= params.halo_spin_frac <= 1.0):
@@ -959,15 +1204,117 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
             f"Unsupported halo_vel_method={params.halo_vel_method!r}; "
             "expected 'eddington' or 'jeans'."
         )
+    nfw_norm = params.nfw_mass_norm.lower()
+    if nfw_norm not in ("r200", "total"):
+        raise ValueError(
+            f"Unsupported nfw_mass_norm={params.nfw_mass_norm!r}; "
+            "expected 'r200' or 'total'."
+        )
+
+    # Component mass budget
+    for name in ("m_d", "m_b", "m_bh"):
+        val = getattr(params, name)
+        if not (0.0 <= val <= 1.0):
+            raise ValueError(f"{name} must be in [0, 1], got {val!r}.")
+    if not (0.0 <= params.f_gas <= 1.0):
+        raise ValueError(f"f_gas must be in [0, 1], got {params.f_gas!r}.")
+    baryon_frac = params.m_d + params.m_b + params.m_bh
+    if baryon_frac >= 1.0:
+        raise ValueError(
+            f"m_d + m_b + m_bh must be < 1 to leave positive dark matter halo mass, "
+            f"got {baryon_frac:.6g}."
+        )
+
+    # Structural scales and cutoffs
+    for name in ("r_d", "z_0", "b_scale"):
+        val = getattr(params, name)
+        if val <= 0.0:
+            raise ValueError(f"{name} must be positive, got {val!r}.")
+    for name in ("r_gas", "z_0_gas", "r_cut_star", "r_cut_gas"):
+        val = getattr(params, name)
+        if val is not None and val <= 0.0:
+            raise ValueError(f"{name} must be positive when set, got {val!r}.")
+
+    # Kinematics, thermodynamics, and chemistry
+    if params.f_R <= 0.0:
+        raise ValueError(f"f_R must be positive, got {params.f_R!r}.")
+    if params.Q_lim < 0.0:
+        raise ValueError(f"Q_lim must be nonnegative, got {params.Q_lim!r}.")
+    if not (0.0 < params.v_esc_frac <= 1.0):
+        raise ValueError(f"v_esc_frac must be in (0, 1], got {params.v_esc_frac!r}.")
+    if params.gas_temp <= 0.0:
+        raise ValueError(f"gas_temp must be positive, got {params.gas_temp!r}.")
+    if params.gas_temp_min <= 0.0:
+        raise ValueError(f"gas_temp_min must be positive, got {params.gas_temp_min!r}.")
+    if params.gamma <= 1.0:
+        raise ValueError(f"gamma must be > 1, got {params.gamma!r}.")
+    if params.mu <= 0.0:
+        raise ValueError(f"mu must be positive, got {params.mu!r}.")
+    if params.n_des_ngb <= 0.0:
+        raise ValueError(f"n_des_ngb must be positive, got {params.n_des_ngb!r}.")
+    for name in ("gas_metallicity", "star_metallicity"):
+        val = getattr(params, name)
+        if val is not None and not (0.0 <= val <= 1.0):
+            raise ValueError(f"{name} must be in [0, 1] when set, got {val!r}.")
+
+    # Particle count vs. particle mass mutual exclusion and bounds
+    for comp in ("gas", "halo", "disk", "bulge"):
+        n_val = getattr(params, f"n_{comp}")
+        m_val = getattr(params, f"m_part_{comp}")
+        if n_val is not None and m_val is not None:
+            raise ValueError(
+                f"Specify at most one of n_{comp} or m_part_{comp}, not both "
+                f"(got n_{comp}={n_val!r}, m_part_{comp}={m_val!r})."
+            )
+        if n_val is not None and n_val < 0:
+            raise ValueError(f"n_{comp} must be nonnegative, got {n_val!r}.")
+        if m_val is not None and m_val <= 0.0:
+            raise ValueError(f"m_part_{comp} must be positive, got {m_val!r}.")
+
+    # Grid and solver parameters
+    if params.n_R_grid < 8 or params.n_z_grid < 8:
+        raise ValueError(
+            f"n_R_grid and n_z_grid must be >= 8, got ({params.n_R_grid}, {params.n_z_grid})."
+        )
+    if params.n_hydro_iter is not None and params.n_hydro_iter < 1:
+        raise ValueError(f"n_hydro_iter must be >= 1 when set, got {params.n_hydro_iter!r}.")
+    if params.hydro_tol <= 0.0:
+        raise ValueError(f"hydro_tol must be positive, got {params.hydro_tol!r}.")
+
+    return mode, halo_method, nfw_norm
+
+
+def generate_isolated_galaxy(params: GalaxyParams) -> dict:
+    """
+    Generate an equilibrium isolated disk galaxy IC and write it to Gadget-HDF5.
+
+    Returns a summary dictionary containing virial quantities, realized total
+    and r200-enclosed masses, stability metrics, Eddington inversion diagnostics,
+    hydrostatic residuals, realized halo spin, and the midplane circular velocity curve.
+    """
+    t0 = time.perf_counter()
+    float_dtype = np.float64 if params.double_precision else np.float32
+    mode, halo_method, nfw_norm = _validate_params(params)
+
+    target_path = Path(params.output_file)
+    info_target_path = target_path.with_name(f"{target_path.stem}_info.txt")
+    for out_p in (target_path, info_target_path):
+        if out_p.is_dir():
+            raise IsADirectoryError(f"Output path is an existing directory: {out_p}")
+        if out_p.exists() and not params.overwrite:
+            raise FileExistsError(
+                f"Output file already exists: {out_p}. "
+                "Set overwrite=True (or pass --force on the CLI) to replace it."
+            )
 
     # 1. Virial scaling and component masses at redshift z
     Hz = hubble_at_z(params.h, params.redshift, params.omega_m, params.omega_l)
     if params.M200 is not None:
-        M200 = params.M200
+        M200 = float(params.M200)
         r200 = (G_GADGET * M200 / (100.0 * Hz**2)) ** (1.0 / 3.0)
         v200 = 10.0 * Hz * r200
     else:
-        v200 = params.v200
+        v200 = float(params.v200)
         r200 = v200 / (10.0 * Hz)
         M200 = v200**3 / (10.0 * G_GADGET * Hz)
 
@@ -978,18 +1325,6 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
     M_bh = params.m_bh * M200
     M_dm = M200 - M_d - M_b - M_bh
 
-    for count_name, mass in (
-        ("n_gas", M_gas),
-        ("n_halo", M_dm),
-        ("n_disk", M_star),
-        ("n_bulge", M_b),
-    ):
-        count = getattr(params, count_name)
-        if count < 0:
-            raise ValueError(f"{count_name} must be nonnegative, got {count}.")
-        if mass > 0.0 and count == 0:
-            raise ValueError(f"{count_name} must be positive when its component has positive mass.")
-
     rng = np.random.default_rng(params.seed)
     r_star = params.r_d
     r_gas = params.r_d if params.r_gas is None else params.r_gas
@@ -997,9 +1332,24 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
     r_cut_gas = 10.0 * r_gas if params.r_cut_gas is None else params.r_cut_gas
     z_0_gas = (0.1 * r_gas) if params.z_0_gas is None else params.z_0_gas
 
-    # Large bulge outer cutoff (f_cut = (200/201)^2 = 0.9901) for exact self-consistency
     r_max_bulge = 200.0 * params.b_scale
-    halo = SphericalHalo(params.halo_profile, M_dm, r200, params.c)
+    halo = SphericalHalo(params.halo_profile, M_dm, r200, params.c, nfw_mass_norm=nfw_norm)
+
+    def _resolve_count(comp: str, comp_mass: float) -> int:
+        n_req = getattr(params, f"n_{comp}")
+        m_req = getattr(params, f"m_part_{comp}")
+        if m_req is not None:
+            return max(1, int(round(comp_mass / m_req))) if comp_mass > 0.0 else 0
+        if n_req is not None:
+            if comp_mass > 0.0 and n_req == 0:
+                raise ValueError(f"n_{comp} must be positive when its component has positive mass.")
+            return int(n_req)
+        return DEFAULT_N_PART[comp] if comp_mass > 0.0 else 0
+
+    n_gas = _resolve_count("gas", M_gas)
+    n_halo = _resolve_count("halo", halo.M_tot)
+    n_disk = _resolve_count("disk", M_star)
+    n_bulge = _resolve_count("bulge", M_b)
 
     cs2_const = float(temp_to_cs2(params.gas_temp, params.mu))
     cs2_min = float(temp_to_cs2(params.gas_temp_min, params.mu))
@@ -1036,25 +1386,37 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
     phi_base = phi_sph + phi_star
     phi_tot = phi_base
     hydro_resid = 0.0
-    if M_gas > 0.0 and params.n_gas > 0:
+    hydro_resid_local = 0.0
+    hydro_n_iter = 0
+    hydro_converged = True
+    if M_gas > 0.0 and n_gas > 0:
         if mode == "solve_z":
             # Iteration 0 in the external potential gives the broadest vertical gas extent
             # (adding gas self-gravity strictly compresses the disk vertically).
             # Precomputing the ring Green's matrix once on the active gas cells reduces
             # all subsequent iterations to millisecond matrix-vector products.
             hydro_resid = np.inf
+            hydro_resid_local = np.inf
+            hydro_converged = False
+            max_iter = 200 if params.n_hydro_iter is None else params.n_hydro_iter
             vol_weight = 2.0 * np.pi * RR * dR[:, None] * dz[None, :]
-            eps2_grid = (0.5 * np.minimum(dR[:, None], dz[None, :])) ** 2
+            eps2_grid = (0.25 * np.hypot(dR[:, None], dz[None, :])) ** 2
             G_mat = None
             act_mask = None
 
-            for it in range(params.n_hydro_iter):
-                rho_new = solve_vertical_hydrostatic_gas(
+            # Phase 1: fast iterations (using cached float32 Green's matrix when available).
+            # For very tight tolerances, exit Phase 1 early once the float32 cache approaches
+            # its precision floor or stalls so remaining iterations go to exact float64 polishing.
+            prev_err = np.inf
+            for it in range(max_iter):
+                rho_target = solve_vertical_hydrostatic_gas(
                     R_grid, dz, phi_tot, M_gas, r_gas, r_cut_gas, cs2_const
                 )
-                denom = np.maximum(np.max(rho_new), 1e-30)
-                hydro_resid = float(np.max(np.abs(rho_new - rho_gas)) / denom)
-                rho_gas = rho_new
+                hydro_resid, hydro_resid_local = _gas_hydro_residuals(
+                    rho_target, rho_gas, R_grid, r_cut_gas
+                )
+                rho_gas = rho_target
+                hydro_n_iter = it + 1
 
                 if it == 0:
                     dM_0 = vol_weight * rho_gas
@@ -1075,22 +1437,53 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
                     phi_gas = axisymmetric_ring_potential(R_grid, z_grid, dR, dz, rho_gas)
                     phi_tot = phi_base + phi_gas
 
-                if hydro_resid < params.hydro_tol:
+                cur_err = max(hydro_resid, hydro_resid_local)
+                if cur_err < params.hydro_tol:
                     break
-            else:
-                warnings.warn(
-                    f"Gas hydrostatic equilibrium did not converge after "
-                    f"{max(params.n_hydro_iter, 0)} iterations "
-                    f"(residual={hydro_resid:.3g}, tolerance={params.hydro_tol:.3g}). "
-                    "Continuing with the current solution.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+                if G_mat is not None and it >= 1:
+                    if cur_err < 2e-5 or (cur_err < 1e-3 and cur_err >= 0.95 * prev_err):
+                        break
+                prev_err = cur_err
 
-            # Evaluate full-grid gas potential once after convergence
+            # Phase 2: exact full-grid float64 potential verification and polishing.
+            # Ensures that phi_tot is the exact potential of the final output rho_gas
+            # and that hydro_converged / strict_convergence reflect the final exact residual.
             if G_mat is not None:
                 phi_gas = axisymmetric_ring_potential(R_grid, z_grid, dR, dz, rho_gas)
                 phi_tot = phi_base + phi_gas
+            rho_check = solve_vertical_hydrostatic_gas(
+                R_grid, dz, phi_tot, M_gas, r_gas, r_cut_gas, cs2_const
+            )
+            hydro_resid, hydro_resid_local = _gas_hydro_residuals(
+                rho_check, rho_gas, R_grid, r_cut_gas
+            )
+            while max(hydro_resid, hydro_resid_local) >= params.hydro_tol and hydro_n_iter < max_iter:
+                rho_gas = rho_check
+                hydro_n_iter += 1
+                phi_gas = axisymmetric_ring_potential(R_grid, z_grid, dR, dz, rho_gas)
+                phi_tot = phi_base + phi_gas
+                rho_check = solve_vertical_hydrostatic_gas(
+                    R_grid, dz, phi_tot, M_gas, r_gas, r_cut_gas, cs2_const
+                )
+                hydro_resid, hydro_resid_local = _gas_hydro_residuals(
+                    rho_check, rho_gas, R_grid, r_cut_gas
+                )
+
+            hydro_converged = max(hydro_resid, hydro_resid_local) < params.hydro_tol
+            if not hydro_converged:
+                limit_label = f"automatic limit ({max_iter})" if params.n_hydro_iter is None else str(max_iter)
+                msg = (
+                    f"Gas hydrostatic equilibrium did not converge after {limit_label} iterations "
+                    f"(global_resid={hydro_resid:.3g}, local_resid={hydro_resid_local:.3g}, "
+                    f"tolerance={params.hydro_tol:.3g})."
+                )
+                if params.strict_convergence:
+                    raise RuntimeError(msg)
+                warnings.warn(
+                    msg + " Continuing with the current solution.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         else:
             rho_gas = sech2_disk_density(RR, ZZ, M_gas, r_gas, z_0_gas, r_cut_gas)
             phi_gas = axisymmetric_ring_potential(R_grid, z_grid, dR, dz, rho_gas)
@@ -1107,7 +1500,7 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
     kappa2 = np.maximum(3.0 * omega2 + d2phi_dR2, 1e-12)
     kappa_mid = np.sqrt(kappa2[:, 0])
 
-    r_1d_max = max(halo.r_max, r_max_bulge, r_max_grid) * 1.05
+    r_1d_max = max(halo.r_max, r_max_bulge, r_max_grid) * 20.0
     r_1d = np.geomspace(1e-4 * min(r_star, halo.a, params.b_scale), r_1d_max, 2048)
     phi_bar_1d = spherical_average_potential(
         r_1d, R_grid, z_grid, phi_disk_tot, phi_sph_fn, M_star + M_gas
@@ -1119,7 +1512,7 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
         sig_z2_dm, vphi2_dm = compute_jeans_moments(R_grid, z_grid, dphi_dR, dphi_dz, rho_dm)
 
     Q_star_min = np.nan
-    if M_star > 0.0 and params.n_disk > 0:
+    if M_star > 0.0 and n_disk > 0:
         sig_z2_d, _ = compute_jeans_moments(R_grid, z_grid, dphi_dR, dphi_dz, rho_star)
         sig_R2_d = params.f_R * sig_z2_d
 
@@ -1140,15 +1533,23 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
             Q_star_min = float(np.min(Q_star))
 
         sig_phi2_d = sig_R2_d * np.clip(kappa2 / (4.0 * omega2), 0.25, 1.0)
-        p_R_d = rho_star * sig_R2_d
-        dp_R_dR = np.gradient(p_R_d, R_grid, axis=0, edge_order=2)
-        vc2 = np.maximum(R_grid[:, None] * dphi_dR, 0.0)
-        vphi_mean2_d = vc2 + sig_R2_d - sig_phi2_d + (R_grid[:, None] / np.maximum(rho_star, 1e-30)) * dp_R_dR
-        vphi_mean_d = np.sqrt(np.clip(vphi_mean2_d, 0.0, vc2))
+        valid_star_R = np.max(rho_star, axis=1) > 0.0
+        R_star_valid = R_grid[valid_star_R]
+        p_R_sub = rho_star[valid_star_R] * sig_R2_d[valid_star_R]
+        edge_ord_s = 2 if len(R_star_valid) >= 3 else 1
+        dp_R_sub = np.gradient(p_R_sub, R_star_valid, axis=0, edge_order=edge_ord_s)
+        vc2_sub = np.maximum(R_star_valid[:, None] * dphi_dR[valid_star_R], 0.0)
+        vphi_mean2_sub = (
+            vc2_sub
+            + sig_R2_d[valid_star_R]
+            - sig_phi2_d[valid_star_R]
+            + (R_star_valid[:, None] / np.maximum(rho_star[valid_star_R], 1e-30)) * dp_R_sub
+        )
+        vphi_mean_d_sub = np.sqrt(np.clip(vphi_mean2_sub, 0.0, vc2_sub))
 
     Q_gas_min = np.nan
     T_gas_med_K = params.gas_temp
-    if M_gas > 0.0 and params.n_gas > 0:
+    if M_gas > 0.0 and n_gas > 0:
         if mode == "solve_temp":
             P_gas_grid, cs2_gas_grid = solve_vertical_hydrostatic_pressure(
                 z_grid, dphi_dz, rho_gas, cs2_min
@@ -1159,12 +1560,14 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
             P_gas_grid = rho_gas * cs2_const
             u_gas_grid = np.full_like(rho_gas, cs2_const / (params.gamma - 1.0))
 
+        valid_gas_R = np.max(rho_gas, axis=1) > 0.0
+        R_gas_valid = R_grid[valid_gas_R]
         if mode == "fixed":
-            vphi_gas2 = R_grid[:, None] * dphi_dR
+            dP_over_rho_gas_sub = np.zeros_like(rho_gas[valid_gas_R])
         else:
-            dP_dR = np.gradient(P_gas_grid, R_grid, axis=0, edge_order=2)
-            vphi_gas2 = R_grid[:, None] * (dphi_dR + dP_dR / np.maximum(rho_gas, 1e-30))
-        vphi_gas_grid = np.sqrt(np.maximum(vphi_gas2, 0.0))
+            edge_ord_g = 2 if len(R_gas_valid) >= 3 else 1
+            dP_dR_sub = np.gradient(P_gas_grid[valid_gas_R], R_gas_valid, axis=0, edge_order=edge_ord_g)
+            dP_over_rho_gas_sub = dP_dR_sub / np.maximum(rho_gas[valid_gas_R], 1e-30)
 
         x_cut_g = r_cut_gas / r_gas
         sigma_gas_R = (
@@ -1181,21 +1584,39 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
             (R_grid, z_grid), field, bounds_error=False, fill_value=None
         )(pts)
 
+    def interp2d_clamped(R_sub: np.ndarray, field_sub: np.ndarray, pts: np.ndarray) -> np.ndarray:
+        pts_c = np.column_stack((
+            np.clip(pts[:, 0], R_sub[0], R_sub[-1]),
+            np.clip(pts[:, 1], z_grid[0], z_grid[-1]),
+        ))
+        return RegularGridInterpolator(
+            (R_sub, z_grid), field_sub, bounds_error=False, fill_value=None
+        )(pts_c)
+
     particles: dict[int, dict[str, np.ndarray]] = {}
     has_metals = (params.gas_metallicity is not None) or (params.star_metallicity is not None)
-    eddington_err = 0.0
+    eddington_diag: dict[str, float | int] = {
+        "median_rel_err": 0.0,
+        "p95_rel_err": 0.0,
+        "max_rel_err": 0.0,
+        "frac_gt_5pct": 0.0,
+        "frac_gt_10pct": 0.0,
+        "frac_negative_fE": 0.0,
+        "n_fallback_uniform": 0,
+    }
+    bulge_eddington_diag: dict[str, float | int] = dict(eddington_diag)
     halo_lambda_actual = 0.0
     halo_spin_eff = params.halo_spin_frac
 
     # 6. Sample particle positions, velocities, and thermodynamic fields
-    if params.n_halo > 0 and M_dm > 0.0:
-        pos = halo.sample_positions(rng, params.n_halo)
-        m_dm_part = M_dm / params.n_halo
+    if n_halo > 0 and M_dm > 0.0:
+        pos = halo.sample_positions(rng, n_halo)
+        m_dm_part = halo.M_tot / n_halo
         if halo_method == "eddington":
-            vel, eddington_err, halo_lambda_actual, halo_spin_eff = sample_eddington_velocities(
+            vel, eddington_diag, halo_lambda_actual, halo_spin_eff = sample_eddington_velocities(
                 rng,
                 pos,
-                halo.density,
+                halo.eddington_density,
                 r_1d,
                 phi_bar_1d,
                 m_part=m_dm_part,
@@ -1211,7 +1632,7 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
 
             if params.halo_lambda is not None:
                 v_R, v_phi, v_z = sample_bound_gaussian_cyl_vel(
-                    rng, np.zeros(params.n_halo), sig_rz, np.sqrt(vphi2), sig_rz, v_esc, params.v_esc_frac
+                    rng, np.zeros(n_halo), sig_rz, np.sqrt(vphi2), sig_rz, v_esc, params.v_esc_frac
                 )
                 vel_iso = cylindrical_to_cartesian_vel(pos, v_R, v_phi, v_z)
                 vel, halo_lambda_actual, halo_spin_eff = _apply_lynden_bell_spin(
@@ -1230,16 +1651,16 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
         particles[1] = {
             "Coordinates": pos.astype(float_dtype),
             "Velocities": vel.astype(float_dtype),
-            "Masses": np.full(params.n_halo, m_dm_part, dtype=float_dtype),
+            "Masses": np.full(n_halo, m_dm_part, dtype=float_dtype),
         }
 
-    if params.n_disk > 0 and M_star > 0.0:
-        pos = sample_sech2_disk_positions(rng, params.n_disk, r_star, params.z_0, r_cut_star)
+    if n_disk > 0 and M_star > 0.0:
+        pos = sample_sech2_disk_positions(rng, n_disk, r_star, params.z_0, r_cut_star)
         pts = np.column_stack((np.hypot(pos[:, 0], pos[:, 1]), np.abs(pos[:, 2])))
-        sig_R = np.sqrt(np.maximum(interp2d(sig_R2_d, pts), 0.0))
-        sig_z = np.sqrt(np.maximum(interp2d(sig_z2_d, pts), 0.0))
-        sig_phi = np.sqrt(np.maximum(interp2d(sig_phi2_d, pts), 0.0))
-        vphi_m = np.maximum(interp2d(vphi_mean_d, pts), 0.0)
+        sig_R = np.sqrt(np.maximum(interp2d_clamped(R_star_valid, sig_R2_d[valid_star_R], pts), 0.0))
+        sig_z = np.sqrt(np.maximum(interp2d_clamped(R_star_valid, sig_z2_d[valid_star_R], pts), 0.0))
+        sig_phi = np.sqrt(np.maximum(interp2d_clamped(R_star_valid, sig_phi2_d[valid_star_R], pts), 0.0))
+        vphi_m = np.maximum(interp2d_clamped(R_star_valid, vphi_mean_d_sub, pts), 0.0)
         v_esc = interp2d(v_esc_grid, pts)
 
         v_R, v_phi, v_z = sample_bound_gaussian_cyl_vel(
@@ -1249,64 +1670,67 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
         d_star = {
             "Coordinates": pos.astype(float_dtype),
             "Velocities": vel.astype(float_dtype),
-            "Masses": np.full(params.n_disk, M_star / params.n_disk, dtype=float_dtype),
+            "Masses": np.full(n_disk, M_star / n_disk, dtype=float_dtype),
         }
         if params.star_metallicity is not None:
-            d_star["Metallicity"] = np.full(params.n_disk, params.star_metallicity, dtype=float_dtype)
+            d_star["Metallicity"] = np.full(n_disk, params.star_metallicity, dtype=float_dtype)
         particles[2] = d_star
 
-    if params.n_bulge > 0 and M_b > 0.0:
-        pos = sample_hernquist_positions(rng, params.n_bulge, params.b_scale, r_max_bulge)
-        vel, _, _, _ = sample_eddington_velocities(
+    if n_bulge > 0 and M_b > 0.0:
+        pos = sample_hernquist_positions(rng, n_bulge, params.b_scale, r_max_bulge)
+        vel, bulge_eddington_diag, _, _ = sample_eddington_velocities(
             rng,
             pos,
-            lambda r: truncated_hernquist_density(r, M_b, params.b_scale, r_max_bulge),
+            lambda r: truncated_hernquist_density(r, M_b, params.b_scale, r_max_bulge, clip_outer=False),
             r_1d,
             phi_bar_1d,
-            m_part=M_b / params.n_bulge,
+            m_part=M_b / n_bulge,
         )
         d_bulge = {
             "Coordinates": pos.astype(float_dtype),
             "Velocities": vel.astype(float_dtype),
-            "Masses": np.full(params.n_bulge, M_b / params.n_bulge, dtype=float_dtype),
+            "Masses": np.full(n_bulge, M_b / n_bulge, dtype=float_dtype),
         }
         if params.star_metallicity is not None:
-            d_bulge["Metallicity"] = np.full(params.n_bulge, params.star_metallicity, dtype=float_dtype)
+            d_bulge["Metallicity"] = np.full(n_bulge, params.star_metallicity, dtype=float_dtype)
         particles[3] = d_bulge
 
-    if params.n_gas > 0 and M_gas > 0.0:
+    if n_gas > 0 and M_gas > 0.0:
         if mode == "solve_z":
             pos = sample_gas_disk_positions_vectorized(
-                rng, params.n_gas, r_gas, r_cut_gas, R_grid, z_edges, dz, rho_gas
+                rng, n_gas, r_gas, r_cut_gas, R_grid, z_edges, dz, rho_gas
             )
         else:
-            pos = sample_sech2_disk_positions(rng, params.n_gas, r_gas, z_0_gas, r_cut_gas)
+            pos = sample_sech2_disk_positions(rng, n_gas, r_gas, z_0_gas, r_cut_gas)
 
-        pts = np.column_stack((np.hypot(pos[:, 0], pos[:, 1]), np.abs(pos[:, 2])))
-        v_phi = np.maximum(interp2d(vphi_gas_grid, pts), 0.0)
+        R_p = np.hypot(pos[:, 0], pos[:, 1])
+        pts = np.column_stack((R_p, np.abs(pos[:, 2])))
+        dphi_dR_p = interp2d(dphi_dR, pts)
+        dP_over_rho_p = interp2d_clamped(R_gas_valid, dP_over_rho_gas_sub, pts)
+        v_phi = np.sqrt(np.maximum(R_p * (dphi_dR_p + dP_over_rho_p), 0.0))
         v_esc = interp2d(v_esc_grid, pts)
         v_phi = np.minimum(v_phi, params.v_esc_frac * v_esc)
-        zeros = np.zeros(params.n_gas)
+        zeros = np.zeros(n_gas)
         vel = cylindrical_to_cartesian_vel(pos, zeros, v_phi, zeros)
 
         if mode == "solve_temp":
             u_min = cs2_min / (params.gamma - 1.0)
-            u_part = np.maximum(interp2d(u_gas_grid, pts), u_min)
+            u_part = np.maximum(interp2d_clamped(R_gas_valid, u_gas_grid[valid_gas_R], pts), u_min)
             T_gas_med_K = float(np.median(cs2_to_temp(u_part * (params.gamma - 1.0), params.mu)))
         else:
-            u_part = np.full(params.n_gas, cs2_const / (params.gamma - 1.0))
+            u_part = np.full(n_gas, cs2_const / (params.gamma - 1.0))
 
-        m_gas_part = M_gas / params.n_gas
+        m_gas_part = M_gas / n_gas
         d_gas = {
             "Coordinates": pos.astype(float_dtype),
             "Velocities": vel.astype(float_dtype),
-            "Masses": np.full(params.n_gas, m_gas_part, dtype=float_dtype),
+            "Masses": np.full(n_gas, m_gas_part, dtype=float_dtype),
             "InternalEnergy": u_part.astype(float_dtype),
         }
         if params.gas_metallicity is not None:
-            d_gas["Metallicity"] = np.full(params.n_gas, params.gas_metallicity, dtype=float_dtype)
+            d_gas["Metallicity"] = np.full(n_gas, params.gas_metallicity, dtype=float_dtype)
         if params.write_smoothing_length:
-            rho_p = np.maximum(interp2d(rho_gas, pts), 1e-12)
+            rho_p = np.maximum(interp2d_clamped(R_gas_valid, rho_gas[valid_gas_R], pts), 1e-12)
             hsml = (3.0 * params.n_des_ngb * m_gas_part / (4.0 * np.pi * rho_p)) ** (1.0 / 3.0)
             d_gas["SmoothingLength"] = hsml.astype(float_dtype)
         particles[0] = d_gas
@@ -1319,18 +1743,89 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
         }
 
     # 7. Recenter each component individually in float64 to prevent halo shot noise
-    #    from offsetting the thin disk.
+    #    from offsetting the thin disk, and measure realized total / r200-enclosed masses.
+    M_tot_realized = 0.0
+    M_enc_r200_realized = 0.0
     for ptype, d in particles.items():
-        if ptype == 5 or len(d["Masses"]) <= 1:
-            continue
         m = d["Masses"].astype(np.float64)
-        m_sum = m.sum()
-        com_pos = (m[:, None] * d["Coordinates"].astype(np.float64)).sum(axis=0) / m_sum
-        com_vel = (m[:, None] * d["Velocities"].astype(np.float64)).sum(axis=0) / m_sum
-        d["Coordinates"] = (d["Coordinates"].astype(np.float64) - com_pos).astype(float_dtype)
-        d["Velocities"] = (d["Velocities"].astype(np.float64) - com_vel).astype(float_dtype)
+        pos64 = d["Coordinates"].astype(np.float64)
+        if ptype != 5 and len(m) > 1:
+            m_sum = m.sum()
+            com_pos = (m[:, None] * pos64).sum(axis=0) / m_sum
+            com_vel = (m[:, None] * d["Velocities"].astype(np.float64)).sum(axis=0) / m_sum
+            pos64 = pos64 - com_pos
+            d["Coordinates"] = pos64.astype(float_dtype)
+            d["Velocities"] = (d["Velocities"].astype(np.float64) - com_vel).astype(float_dtype)
+        M_tot_realized += float(m.sum())
+        r_p = np.linalg.norm(pos64, axis=1)
+        M_enc_r200_realized += float(m[r_p <= r200].sum())
 
-    # 8. Write Gadget-HDF5 (ICFormat = 3)
+    # 8. Prepare summary metadata and write Gadget-HDF5 + *_info.txt
+
+    def _comp_summary(ptype: int) -> dict[str, int | float]:
+        if ptype not in particles or len(particles[ptype]["Masses"]) == 0:
+            return {"n_part": 0, "mass_1e10Msun": 0.0, "m_part_1e10Msun": 0.0, "m_part_Msun": 0.0}
+        m_arr = particles[ptype]["Masses"].astype(np.float64)
+        n_p = int(len(m_arr))
+        m_tot_c = float(m_arr.sum())
+        m_one = m_tot_c / n_p
+        return {
+            "n_part": n_p,
+            "mass_1e10Msun": m_tot_c,
+            "m_part_1e10Msun": m_one,
+            "m_part_Msun": m_one * 1.0e10,
+        }
+
+    components_info = {
+        "gas": _comp_summary(0),
+        "halo": _comp_summary(1),
+        "disk": _comp_summary(2),
+        "bulge": _comp_summary(3),
+        "bh": _comp_summary(5),
+    }
+    n_part_total = sum(int(c["n_part"]) for c in components_info.values())
+
+    v_circ_mid = np.sqrt(np.maximum(R_grid * dphi_dR[:, 0], 0.0))
+    info = {
+        "elapsed_s": time.perf_counter() - t0,
+        "halo_profile": halo.profile,
+        "nfw_mass_norm": nfw_norm,
+        "gas_vertical_mode": mode,
+        "halo_vel_method": halo_method,
+        "halo_lambda_actual": halo_lambda_actual,
+        "halo_spin_frac_eff": halo_spin_eff,
+        "eddington_rho_err": float(eddington_diag["median_rel_err"]),
+        "eddington_diag": eddington_diag,
+        "bulge_eddington_diag": bulge_eddington_diag,
+        "r200_kpc": r200,
+        "M200_1e10Msun": M200,
+        "M_tot_1e10Msun": M_tot_realized,
+        "M_enc_r200_1e10Msun": M_enc_r200_realized,
+        "M_enc_r200_frac": M_enc_r200_realized / M200,
+        "M_dm_tot_1e10Msun": halo.M_tot,
+        "M_dm_enc_r200_1e10Msun": halo.M_enc_r200,
+        "v200_kms": v200,
+        "a_halo_kpc": halo.a,
+        "r_max_halo_kpc": halo.r_max,
+        "r_star_kpc": r_star,
+        "r_cut_star_kpc": r_cut_star,
+        "r_gas_kpc": r_gas,
+        "z_0_gas_kpc": z_0_gas,
+        "r_cut_gas_kpc": r_cut_gas,
+        "r_max_bulge_kpc": r_max_bulge,
+        "T_gas_med_K": T_gas_med_K,
+        "hydro_n_iter": hydro_n_iter,
+        "hydro_converged": hydro_converged,
+        "hydro_resid": hydro_resid,
+        "hydro_resid_local": hydro_resid_local,
+        "Q_star_min": Q_star_min,
+        "Q_gas_min": Q_gas_min,
+        "v_circ_max_kms": float(np.max(v_circ_mid)),
+        "n_part_total": n_part_total,
+        "components": components_info,
+        "R_grid": R_grid,
+        "v_circ_midplane": v_circ_mid,
+    }
     write_gadget_hdf5(
         params.output_file,
         particles,
@@ -1338,29 +1833,9 @@ def generate_isolated_galaxy(params: GalaxyParams) -> dict:
         long_ids=params.long_ids,
         has_metals=has_metals,
     )
-
-    v_circ_mid = np.sqrt(np.maximum(R_grid * dphi_dR[:, 0], 0.0))
-    return {
-        "elapsed_s": time.perf_counter() - t0,
-        "gas_vertical_mode": mode,
-        "halo_vel_method": halo_method,
-        "halo_lambda_actual": halo_lambda_actual,
-        "halo_spin_frac_eff": halo_spin_eff,
-        "eddington_rho_err": eddington_err,
-        "r200_kpc": r200,
-        "M200_1e10Msun": M200,
-        "v200_kms": v200,
-        "a_halo_kpc": halo.a,
-        "r_star_kpc": r_star,
-        "r_gas_kpc": r_gas,
-        "T_gas_med_K": T_gas_med_K,
-        "hydro_resid": hydro_resid,
-        "Q_star_min": Q_star_min,
-        "Q_gas_min": Q_gas_min,
-        "v_circ_max_kms": float(np.max(v_circ_mid)),
-        "R_grid": R_grid,
-        "v_circ_midplane": v_circ_mid,
-    }
+    info_path = write_galaxy_info_file(params.output_file, params, info)
+    info["info_file"] = str(info_path)
+    return info
 
 
 # -----------------------------------------------------------------------------
@@ -1388,6 +1863,10 @@ def main() -> None:
         help="Override random seed.",
     )
     parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="Allow overwriting existing HDF5 and *_info.txt output files.",
+    )
+    parser.add_argument(
         "--dump-default-config", type=str, metavar="FILE", default=None,
         help="Write a template JSON config with all default parameters and exit.",
     )
@@ -1413,20 +1892,35 @@ def main() -> None:
         overrides["output_file"] = args.output
     if args.seed is not None:
         overrides["seed"] = args.seed
+    if args.force:
+        overrides["overwrite"] = True
 
     cfg = GalaxyParams(**overrides)
     try:
         info = generate_isolated_galaxy(cfg)
-    except ValueError as exc:
+    except (ValueError, RuntimeError, FileExistsError, IsADirectoryError) as exc:
         parser.exit(1, f"Error: {exc}\n")
 
+    ed = info["eddington_diag"]
+    comps = info["components"]
     print(
-        f"Wrote {cfg.output_file} in {info['elapsed_s']:.2f} s "
-        f"(gas: {info['gas_vertical_mode']}, halo: {info['halo_vel_method']})"
+        f"Wrote {cfg.output_file} and {info['info_file']} in {info['elapsed_s']:.2f} s "
+        f"(halo: {info['halo_profile']}/{info['halo_vel_method']}, gas: {info['gas_vertical_mode']})"
     )
     print(
-        f"  M200 = {info['M200_1e10Msun']:.3g}e10 Msun, "
-        f"r200 = {info['r200_kpc']:.2f} kpc, "
+        f"  M200_ref = {info['M200_1e10Msun']:.3g}e10 Msun, "
+        f"M_tot = {info['M_tot_1e10Msun']:.3g}e10 Msun, "
+        f"M(<r200) = {info['M_enc_r200_1e10Msun']:.3g}e10 Msun ({100.0 * info['M_enc_r200_frac']:.1f}% of M200_ref)"
+    )
+    print(
+        f"  Particles (total {info['n_part_total']:,}): "
+        f"halo={comps['halo']['n_part']:,} ({comps['halo']['m_part_Msun']:.3g} Msun), "
+        f"disk={comps['disk']['n_part']:,} ({comps['disk']['m_part_Msun']:.3g} Msun), "
+        f"gas={comps['gas']['n_part']:,} ({comps['gas']['m_part_Msun']:.3g} Msun), "
+        f"bulge={comps['bulge']['n_part']:,} ({comps['bulge']['m_part_Msun']:.3g} Msun)"
+    )
+    print(
+        f"  r200 = {info['r200_kpc']:.2f} kpc, "
         f"v200 = {info['v200_kms']:.1f} km/s, "
         f"v_c,max = {info['v_circ_max_kms']:.1f} km/s"
     )
@@ -1434,8 +1928,13 @@ def main() -> None:
         f"  Q_star,min = {info['Q_star_min']:.2f}, "
         f"Q_gas,min = {info['Q_gas_min']:.2f}, "
         f"T_gas,med = {info['T_gas_med_K']:.0f} K, "
-        f"lambda_P = {info['halo_lambda_actual']:.4f} (s={info['halo_spin_frac_eff']:.3f}), "
-        f"eddington_err = {info['eddington_rho_err']:.2e}"
+        f"hydro: {info['hydro_n_iter']} iters, resid = {info['hydro_resid']:.2e} (local {info['hydro_resid_local']:.2e})"
+    )
+    print(
+        f"  lambda_P = {info['halo_lambda_actual']:.4f} (s={info['halo_spin_frac_eff']:.3f}), "
+        f"eddington_err: med={ed['median_rel_err']:.2e}, p95={ed['p95_rel_err']:.2e}, "
+        f">10%={100.0 * ed['frac_gt_10pct']:.2f}%, neg_fE={100.0 * ed['frac_negative_fE']:.2f}%, "
+        f"fallback={ed['n_fallback_uniform']}"
     )
 
 

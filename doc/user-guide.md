@@ -42,11 +42,11 @@ Save the following as `galaxy.json`. It uses a 160 km/s virial velocity, a gas d
 python MakeDiskPy.py --config galaxy.json --output galaxy_ic.hdf5 --seed 42
 ```
 
-Check that `galaxy_ic.hdf5` appears in the current directory. The terminal summary reports the virial mass and radius, peak circular speed, minimum stellar and gas Toomre Q, and realized halo spin.
+Check for `galaxy_ic.hdf5` and `galaxy_ic_info.txt` in the current directory. The terminal summary reports the reference virial mass and radius, realized total and enclosed masses, peak circular speed, minimum stellar and gas Toomre Q, and realized halo spin.
 
 To obtain a JSON template with every setting, run `python MakeDiskPy.py --dump-default-config defaults.json`. Use `defaults.json` as a starting point for model variations. Running `python MakeDiskPy.py` with no arguments generates `isolated_galaxy_ic.hdf5` with the default 110,000 particles.
 
-`--output` and `--seed` take precedence over `output_file` and `seed` in JSON. Relative paths resolve from your working directory. Create the destination directory before running. A successful run replaces an existing file at the output path.
+`--output` and `--seed` take precedence over `output_file` and `seed` in JSON. Relative paths resolve from your working directory. Create the destination directory before running. Use `--force` or set `overwrite` to `true` to replace existing initial conditions and summary files.
 
 ### Command reference
 
@@ -56,6 +56,7 @@ To obtain a JSON template with every setting, run `python MakeDiskPy.py --dump-d
 | `-c FILE`, `--config FILE` | Read a JSON object whose keys are `GalaxyParams` field names. Keys are case-sensitive. |
 | `-o FILE`, `--output FILE` | Override the output HDF5 path. |
 | `--seed INTEGER` | Override the random seed. Use a nonnegative integer. |
+| `-f`, `--force` | Allow replacement of the existing HDF5 or companion summary file. |
 | `--dump-default-config FILE` | Write all default parameters to JSON and exit before generation. An existing file at this path is overwritten. |
 
 ## Python API
@@ -93,15 +94,18 @@ Run `python run_galaxy.py` from `my_project`. The function writes `galaxy_api.hd
 
 ### Return value
 
-`generate_isolated_galaxy(params: GalaxyParams) -> dict` writes to `params.output_file` and returns a dictionary of diagnostics.
+`generate_isolated_galaxy(params: GalaxyParams) -> dict` writes to `params.output_file`, writes a companion `*_info.txt`, and returns a dictionary of diagnostics.
 
 | Keys | Meaning |
 | --- | --- |
-| `M200_1e10Msun`, `r200_kpc`, `v200_kms` | Virial mass in units of 10¹⁰ solar masses, virial radius in kpc, and virial velocity in km/s. |
+| `M200_1e10Msun`, `r200_kpc`, `v200_kms` | Reference virial mass in units of 10¹⁰ solar masses, virial radius in kpc, and virial velocity in km/s. |
+| `M_tot_1e10Msun`, `M_enc_r200_1e10Msun`, `M_enc_r200_frac` | Realized particle mass over the full model and inside `r200`, along with the enclosed mass as a fraction of reference `M200`. |
 | `R_grid`, `v_circ_midplane`, `v_circ_max_kms` | Radial grid in kpc, midplane circular speeds in km/s, and their maximum. |
 | `Q_star_min`, `Q_gas_min`, `T_gas_med_K` | Minimum stellar and gas Toomre Q and median gas temperature in K. |
 | `halo_lambda_actual`, `halo_spin_frac_eff` | Realized Peebles spin and effective streaming fraction. |
-| `hydro_resid`, `eddington_rho_err` | Hydrostatic residual for `solve_z` and density reconstruction error for Eddington halo sampling. |
+| `hydro_converged`, `hydro_n_iter`, `hydro_resid`, `hydro_resid_local` | Final `solve_z` convergence status, iteration count, and global and radial-column residuals. |
+| `eddington_diag`, `bulge_eddington_diag` | Density reconstruction errors, fraction of negative distribution-function bins, and uniform speed fallback counts. |
+| `components`, `info_file` | Realized counts and masses by component, and the path to the companion summary. |
 
 ## Configuration reference
 
@@ -133,7 +137,7 @@ In `solve_z`, changing `mu` changes the pressure support and the density profile
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `M200` | `null` | Virial mass in units of 10¹⁰ solar masses. Takes precedence when supplied. |
+| `M200` | `null` | Reference virial mass in units of 10¹⁰ solar masses. Takes precedence when supplied. |
 | `v200` | `160.0` | Virial circular velocity in km/s when `M200` is omitted. |
 | `c` | `12.0` | NFW concentration at the virial radius, also used for the NFW-matched Hernquist halo. |
 | `redshift` | `0.0` | Redshift at which the code evaluates the Hubble parameter for virial scaling. |
@@ -141,9 +145,12 @@ In `solve_z`, changing `mu` changes the pressure support and the density profile
 | `omega_m` | `0.3` | Matter density parameter for the Hubble calculation. |
 | `omega_l` | `0.7` | Dark energy density parameter for the Hubble calculation. |
 | `halo_profile` | `"hernquist"` | Halo density model, either `hernquist` or `nfw`. |
+| `nfw_mass_norm` | `"r200"` | For an NFW halo, use `r200` to fix the enclosed dark matter mass or `total` to fix the full truncated dark matter mass. |
 | `halo_vel_method` | `"eddington"` | Halo velocity method, either `eddington` or `jeans`. |
 | `halo_lambda` | `null` | Target signed Peebles spin parameter. Leave `halo_spin_frac` at zero when specifying it. |
 | `halo_spin_frac` | `0.0` | Signed streaming setting in `[-1, 1]` when `halo_lambda` is omitted. |
+
+The dark matter budget is reference `M200` minus the model's disk, bulge, and black hole masses. The Hernquist halo and NFW `total` mode assign that budget to the full halo. NFW `r200` assigns it to the dark matter inside `r200`, so the outer halo adds to the total particle mass. The measured mass inside `r200` also depends on how much of each baryonic component lies inside it.
 
 ### Component masses and geometry
 
@@ -168,16 +175,21 @@ In `solve_z`, changing `mu` changes the pressure support and the density profile
 | `f_R` | `1.0` | Baseline ratio of radial to vertical stellar disk velocity variance, `σ_R² / σ_z²`. |
 | `Q_lim` | `1.5` | Sets the centrally tapered stellar Toomre Q floor. Set to zero to disable it. |
 | `v_esc_frac` | `0.95` | Speed cap as a fraction of local escape speed for gas rotation and bounded Gaussian velocity sampling. |
-| `n_gas` | `20000` | Gas disk particle count. |
-| `n_halo` | `50000` | Dark matter halo particle count. |
-| `n_disk` | `30000` | Stellar disk particle count. |
-| `n_bulge` | `10000` | Stellar bulge particle count. |
+| `n_gas` | `null` | Gas disk particle count. Falls back to 20,000. |
+| `n_halo` | `null` | Dark matter halo particle count. Falls back to 50,000. |
+| `n_disk` | `null` | Stellar disk particle count. Falls back to 30,000. |
+| `n_bulge` | `null` | Stellar bulge particle count. Falls back to 10,000. |
+| `m_part_gas` | `null` | Target gas particle mass in units of 10¹⁰ solar masses. |
+| `m_part_halo` | `null` | Target dark matter particle mass in units of 10¹⁰ solar masses. |
+| `m_part_disk` | `null` | Target stellar disk particle mass in units of 10¹⁰ solar masses. |
+| `m_part_bulge` | `null` | Target stellar bulge particle mass in units of 10¹⁰ solar masses. |
 | `n_R_grid` | `96` | Radial grid resolution. |
 | `n_z_grid` | `64` | Vertical grid resolution. |
-| `n_hydro_iter` | `10` | Maximum number of hydrostatic iterations in `solve_z`. |
-| `hydro_tol` | `0.001` | Relative density-residual tolerance in `solve_z`. |
+| `n_hydro_iter` | `null` | Maximum number of hydrostatic iterations in `solve_z`. The automatic limit is 200. |
+| `hydro_tol` | `0.001` | Tolerance for both the global and radial-column density residuals in `solve_z`. |
+| `strict_convergence` | `false` | Raise an error before writing outputs when `solve_z` fails the final residual check. |
 
-Each component with positive mass requires a positive integer particle count. To remove the gas disk, set `f_gas` and `n_gas` to zero. To remove the bulge, set `m_b` and `n_bulge` to zero.
+For each component, supply at most one of `n_*` and `m_part_*`. The generator rounds the component mass divided by the target particle mass to a particle count, with a minimum of one for a positive-mass component. The actual particle mass is the component mass divided by that count. If both settings are omitted, the fallback count applies to a positive-mass component. To remove the gas disk, set `f_gas` to zero. To remove the bulge, set `m_b` to zero.
 
 ### Output and optional particle fields
 
@@ -188,13 +200,14 @@ Each component with positive mass requires a positive integer particle count. To
 | `write_smoothing_length` | `true` | Writes the initial gas `SmoothingLength` estimate. |
 | `n_des_ngb` | `32.0` | Target neighbor count used to estimate the initial gas smoothing length. |
 | `output_file` | `"isolated_galaxy_ic.hdf5"` | Destination HDF5 path. |
+| `overwrite` | `false` | Allow replacement of an existing HDF5 or companion summary. |
 | `double_precision` | `false` | Writes floating-point particle datasets in 64-bit precision when enabled. |
 | `long_ids` | `false` | Forces 64-bit particle IDs. The writer also uses 64-bit IDs when the total particle count reaches 2³¹. |
 | `seed` | `42` | Nonnegative integer random seed. To reproduce a run, record the resolved parameters, seed, script version, and dependency versions. |
 
 ## HDF5 output
 
-The generator writes one Gadget-HDF5 file (`ICFormat = 3`) containing a `Header` group and the particle groups present in the model.
+The generator writes one Gadget-HDF5 file (`ICFormat = 3`) containing a `Header` group and the particle groups present in the model. The companion `*_info.txt` records the setup and diagnostics. The HDF5 file is published first, so check both outputs if a run reports a write error. The writer uses Gadget-2/3 header attributes. GIZMO read-in has been verified by the project. Direct GADGET-4 HDF5 read-in has yet to be tested.
 
 | Group | Component |
 | --- | --- |
@@ -238,4 +251,5 @@ For the examples in this guide, expect `PartType0` (gas) to contain 2,000 partic
 | `ModuleNotFoundError` names `MakeDiskPy` | For the standalone API workflow, check that `MakeDiskPy.py` is beside your script and that the import uses the same capitalization. |
 | The CLI reports an unknown parameter | Check the spelling and capitalization of the JSON key against the template from `--dump-default-config`. |
 | The output path fails | Check that the parent directory exists and is writable. |
-| `solve_z` reports that hydrostatic equilibrium did not converge | The generator uses the last iterate. Review the reported residual and try increasing `n_hydro_iter` if you need to meet `hydro_tol`. |
+| An output file already exists | Choose a different path or explicitly allow replacement using `--force` or `overwrite`. |
+| `solve_z` reports that hydrostatic equilibrium did not converge | Review the global and local residuals. Increase `n_hydro_iter` if the solver needs more iterations. A warning leaves the last iterate in the output. Use `strict_convergence` to stop generation on failure. |
